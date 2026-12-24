@@ -1829,13 +1829,14 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   // RENDER GIAO DIỆN
   // ==========================================
  const navTabs = [
-    { id: 'kho-de', label: 'Kho Đề', icon: BookOpen },
-    ...(userRole === 'owner' ? [{ id: 'nhap-de', label: 'Nhập Đề', icon: FileUp }] : []),
-    ...(userRole === 'owner' ? [{ id: 'quan-ly-khach', label: 'Khách', icon: User }] : []),
-    { id: 'lam-bai', label: 'Làm Bài', icon: PenTool },
-    { id: 'thong-ke', label: 'Thống Kê', icon: BarChart3 },
-  ];
-  const letters = ['A', 'B', 'C', 'D'];
+  { id: 'kho-de', label: 'Kho Đề', icon: BookOpen },
+  ...(userRole === 'owner' ? [{ id: 'nhap-de', label: 'Nhập Đề', icon: FileUp }] : []),
+  ...(userRole === 'owner' ? [{ id: 'quan-ly-khach', label: 'Khách', icon: User }] : []),
+  { id: 'lam-bai', label: 'Làm Bài', icon: PenTool },
+  ...(!activeQuiz || activeQuiz.submitted
+    ? [{ id: 'thong-ke', label: 'Thống Kê', icon: BarChart3 }]
+    : []),
+];
 
   // Màn hình đăng nhập Chủ / Khách
   if (!userRole) {
@@ -2528,7 +2529,7 @@ onClick={() =>
           )}
 
           {/* ---------- TAB 3: LÀM BÀI ---------- */}
-          {activeTab === 'lam-bai' && (
+         {activeTab === 'thong-ke' && (!activeQuiz || activeQuiz.submitted) && (
             <div>
               {!activeQuiz ? (
                 <div className="p-10 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -2775,23 +2776,26 @@ onClick={() =>
                   {/* Bảng chọn nhanh câu hỏi */}
                  {/* Thanh ma trận câu hỏi nhỏ gọn + kéo lên đầu/cuối tự dàn ngang */}
                   {(() => {
-                    const isTop = matrixPosition === 'top';
+                    const isTop = matrixPosition === 'top'
+                    ? 'pt-28 md:pt-32'
+                    : matrixPosition === 'left'
+                    ? 'md:pl-40'
+                    : matrixPosition === 'right'
+                    ? 'md:pr-40'
+                    : 'pb-32';
                     const isBottom = matrixPosition === 'bottom';
                     const isHorizontal = isTop || isBottom;
                     const hasCustomPos = matrixCoords.x !== null && matrixCoords.y !== null;
 
-                    const customStyle = hasCustomPos
-                      ? isTop
-                        ? { left: '50%', top: '112px', bottom: 'auto', transform: 'translateX(-50%)' }
-                        : isBottom
-                        ? { left: '50%', top: 'auto', bottom: '10px', transform: 'translateX(-50%)' }
-                        : { left: `${matrixCoords.x}px`, top: `${matrixCoords.y}px`, bottom: 'auto', transform: 'none' }
-                      : undefined;
+                    const customStyle =
+                      hasCustomPos && !isHorizontal
+                        ? { left: `${matrixCoords.x}px`, top: `${matrixCoords.y}px`, bottom: 'auto', transform: 'none' }
+                        : undefined;
 
                     const posClass = isTop
-                      ? 'fixed top-28 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-28 overflow-y-auto'
+                      ? 'fixed top-28 left-1/2 -translate-x-1/2 z-40 w-[min(92vw,720px)] max-h-24 overflow-y-auto'
                       : isBottom
-                      ? 'fixed bottom-2.5 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-28 overflow-y-auto'
+                      ? 'fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[min(92vw,720px)] max-h-24 overflow-y-auto'
                       : matrixPosition === 'left'
                       ? 'fixed left-2 top-1/2 -translate-y-1/2 z-40 w-36 max-h-[65vh] overflow-y-auto'
                       : 'fixed right-2 top-1/2 -translate-y-1/2 z-40 w-36 max-h-[65vh] overflow-y-auto';
