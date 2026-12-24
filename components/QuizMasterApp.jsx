@@ -696,14 +696,17 @@ export default function App() {
   const [clock, setClock] = useState(new Date());
   const [showScrollTop, setShowScrollTop] = useState(false);
 
-  // Đăng nhập & phân quyền Chủ / Khách
+ // Đăng nhập & phân quyền Chủ / Khách (Bắt buộc tài khoản + mật khẩu)
   const [userRole, setUserRole] = useState(null); // null | 'owner' | 'guest'
-  const [loginMode, setLoginMode] = useState('pin'); // 'pin' | 'email'
-  const [ownerPin, setOwnerPin] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
+  const [currentUsername, setCurrentUsername] = useState(''); // tên tài khoản đang đăng nhập
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  // Cấu hình tài khoản Chủ mặc định (bạn có thể đổi tên / mật khẩu tại đây)
+  const OWNER_USERNAME = 'admin';
+  const OWNER_PASSWORD = 'mk@16032k7'; // Đổi thành mật khẩu của bạn
 
   // Toast thông báo (thay thế alert)
   const [toast, setToast] = useState(null);
@@ -1006,66 +1009,131 @@ export default function App() {
     return () => unsub();
   }, [user]);
 
-  // Hàm xử lý đăng nhập Khách / Chủ
-  const handleEnterAsGuest = async () => {
-    setLoginError('');
-    setIsLoggingIn(true);
-    try {
-      if (isFirebaseConfigured && auth && !auth.currentUser) {
-        await signInAnonymously(auth);
-      }
-    } catch (e) {
-      console.debug('Guest auth fallback local');
-    } finally {
-      setIsLoggingIn(false);
-      setUserRole('guest');
-      setActiveTab('kho-de');
-      showToast('Đã vào hệ thống với tư cách Khách.', 'info');
-    }
-  };
+// State quản lý tài khoản Khách (chỉ dành cho Chủ)
+  const [guestAccounts, setGuestAccounts] = useState([]);
+  const [newGuestUser, setNewGuestUser] = useState('');
+  const [newGuestPass, setNewGuestPass] = useState('');
+  const [newGuestName, setNewGuestName] = useState('');
 
-  const handleLoginAsOwner = async (e) => {
+  // Tải danh sách tài khoản Khách từ Firestore (khi là Chủ)
+  useEffect(() => {
+    if (!isFirebaseConfigured || !db || !user || userRole !== 'owner') return;
+    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'guest_accounts');
+    const unsub = onSnapshot(colRef, (snapshot) => {
+      const rows = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setGuestAccounts(rows);
+    });
+    return () => unsub();
+  }, [user, userRole]);
+
+  // Đăng nhập thống nhất (Bắt buộc Tên tài khoản + Mật khẩu)
+  const handleUnifiedLogin = async (e) => {
     if (e) e.preventDefault();
     setLoginError('');
+    const uname = loginUsername.trim().toLowerCase();
+    const pwd = loginPassword.trim();
+
+    if (!uname || !pwd) {
+      setLoginError('Vui lòng nhập đầy đủ Tên tài khoản và Mật khẩu.');
+      return;
+    }
+
     setIsLoggingIn(true);
     try {
-      if (loginMode === 'pin') {
-        if (ownerPin.trim() !== DEFAULT_OWNER_PIN) {
-          setLoginError(`Mã PIN quản trị chưa đúng (mặc định: ${DEFAULT_OWNER_PIN}).`);
-          setIsLoggingIn(false);
-          return;
-        }
+      // 1. Tài khoản Chủ
+      if (uname === OWNER_USERNAME && pwd === OWNER_PASSWORD) {
         if (isFirebaseConfigured && auth && !auth.currentUser) {
           await signInAnonymously(auth);
         }
-      } else {
-        if (!ownerEmail.trim() || !ownerPassword.trim()) {
-          setLoginError('Vui lòng nhập đầy đủ Email và Mật khẩu.');
-          setIsLoggingIn(false);
+        setUserRole('owner');
+        setCurrentUsername(OWNER_USERNAME);
+        setActiveTab('kho-de');
+        showToast('Đăng nhập Tài khoản Chủ thành công!', 'success');
+        return;
+      }
+
+      // 2. Đăng nhập bằng Email/Password Firebase cho Chủ
+      if (uname.includes('@') && isFirebaseConfigured && auth) {
+        try {
+          await signInWithEmailAndPassword(auth, uname, pwd);
+          setUserRole('owner');
+          setCurrentUsername(uname);
+          setActiveTab('kho-de');
+          showToast('Đăng nhập Tài khoản Chủ (Email) thành công!', 'success');
           return;
+        } catch (err) {}
+      }
+
+      // 3. Tài khoản Khách do Chủ cấp trên Firestore
+      if (isFirebaseConfigured && db) {
+        if (auth && !auth.currentUser) {
+          await signInAnonymously(auth);
         }
-        if (isFirebaseConfigured && auth) {
-          await signInWithEmailAndPassword(auth, ownerEmail.trim(), ownerPassword.trim());
-        } else {
-          setLoginError('Chế độ cục bộ không hỗ trợ xác thực Email. Hãy dùng mã PIN.');
-          setIsLoggingIn(false);
+        const snap = await getDoc(
+          doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', uname)
+        );
+        if (snap.exists() && snap.data().password === pwd) {
+          setUserRole('guest');
+          setCurrentUsername(snap.data().username);
+          setActiveTab('kho-de');
+          showToast(`Chào mừng ${snap.data().displayName || uname}!`, 'success');
           return;
         }
       }
-      setUserRole('owner');
-      setActiveTab('kho-de');
-      showToast('Đăng nhập tài khoản Chủ thành công!', 'success');
+
+      setLoginError('Tên tài khoản hoặc mật khẩu không đúng.');
     } catch (err) {
-      setLoginError('Email hoặc mật khẩu không đúng, hoặc chưa bật Email/Password trên Firebase.');
+      setLoginError('Lỗi kết nối xác thực. Vui lòng thử lại.');
     } finally {
       setIsLoggingIn(false);
+    }
+  };
+
+  // Chủ tạo tài khoản Khách mới
+  const handleCreateGuestAccount = async (e) => {
+    e.preventDefault();
+    const cleanUser = newGuestUser.trim().toLowerCase().replace(/\s+/g, '');
+    if (!cleanUser || !newGuestPass.trim()) {
+      showToast('Vui lòng nhập đủ tên đăng nhập và mật khẩu!', 'error');
+      return;
+    }
+    if (!isFirebaseConfigured || !db) {
+      showToast('Chưa kết nối Firebase.', 'error');
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', cleanUser), {
+        username: cleanUser,
+        password: newGuestPass.trim(),
+        displayName: newGuestName.trim() || cleanUser,
+        createdAt: Date.now(),
+      });
+      setNewGuestUser('');
+      setNewGuestPass('');
+      setNewGuestName('');
+      showToast(`Đã tạo tài khoản khách "${cleanUser}"!`, 'success');
+    } catch (err) {
+      showToast('Không thể tạo tài khoản khách.', 'error');
+    }
+  };
+
+  // Chủ xóa tài khoản Khách
+  const handleDeleteGuestAccount = async (uname) => {
+    if (!isFirebaseConfigured || !db) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', uname));
+      showToast(`Đã xóa tài khoản "${uname}".`, 'info');
+    } catch (err) {
+      showToast('Không thể xóa tài khoản.', 'error');
     }
   };
 
   const handleLogoutRole = () => {
     setUserRole(null);
-    setOwnerPin('');
-    setOwnerPassword('');
+    setCurrentUsername('');
+    setLoginUsername('');
+    setLoginPassword('');
     setLoginError('');
     setActiveTab('kho-de');
     setActiveQuiz(null);
@@ -1649,13 +1717,13 @@ export default function App() {
   // ==========================================
   // RENDER GIAO DIỆN
   // ==========================================
-  const navTabs = [
+ const navTabs = [
     { id: 'kho-de', label: 'Kho Đề', icon: BookOpen },
     ...(userRole === 'owner' ? [{ id: 'nhap-de', label: 'Nhập Đề', icon: FileUp }] : []),
+    ...(userRole === 'owner' ? [{ id: 'quan-ly-khach', label: 'Khách', icon: User }] : []),
     { id: 'lam-bai', label: 'Làm Bài', icon: PenTool },
     { id: 'thong-ke', label: 'Thống Kê', icon: BarChart3 },
   ];
-
   const letters = ['A', 'B', 'C', 'D'];
 
   // Màn hình đăng nhập Chủ / Khách
@@ -1672,7 +1740,7 @@ export default function App() {
                 <div>
                   <h1 className="font-extrabold text-xl leading-tight">QuizMaster AI</h1>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Luyện thi trắc nghiệm đồng bộ Real-time
+                    Đăng nhập để truy cập hệ thống
                   </p>
                 </div>
               </div>
@@ -1685,91 +1753,38 @@ export default function App() {
               </button>
             </div>
 
-            {/* Vào nhanh với tư cách Khách */}
-            <button
-              onClick={handleEnterAsGuest}
-              disabled={isLoggingIn}
-              className="w-full py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-lg flex items-center justify-center gap-2 transition disabled:opacity-50"
-            >
-              <User className="w-5 h-5" />
-              Vào với tư cách Khách (Không cần đăng ký)
-            </button>
-
-            <div className="relative flex items-center py-1">
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800"></div>
-              <span className="shrink-0 mx-3 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                Hoặc đăng nhập Chủ / Quản trị
-              </span>
-              <div className="flex-grow border-t border-slate-200 dark:border-slate-800"></div>
-            </div>
-
-            {/* Chọn hình thức đăng nhập Chủ */}
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginMode('pin');
-                  setLoginError('');
-                }}
-                className={`py-2 rounded-lg text-xs font-bold transition ${
-                  loginMode === 'pin'
-                    ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Mã PIN quản trị
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginMode('email');
-                  setLoginError('');
-                }}
-                className={`py-2 rounded-lg text-xs font-bold transition ${
-                  loginMode === 'email'
-                    ? 'bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Email / Mật khẩu
-              </button>
-            </div>
-
-            <form onSubmit={handleLoginAsOwner} className="space-y-3">
-              {loginMode === 'pin' ? (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                    Mã PIN Chủ đề (mặc định: <span className="font-mono text-indigo-500">{DEFAULT_OWNER_PIN}</span>)
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="password"
-                      value={ownerPin}
-                      onChange={(e) => setOwnerPin(e.target.value)}
-                      placeholder="Nhập mã PIN quản trị..."
-                      className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
+            <form onSubmit={handleUnifiedLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Tên tài khoản (hoặc Email)
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
-                    type="email"
-                    value={ownerEmail}
-                    onChange={(e) => setOwnerEmail(e.target.value)}
-                    placeholder="Email quản trị..."
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    type="text"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Nhập tên tài khoản..."
+                    className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                   />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Mật khẩu
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="password"
-                    value={ownerPassword}
-                    onChange={(e) => setOwnerPassword(e.target.value)}
-                    placeholder="Mật khẩu..."
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Nhập mật khẩu..."
+                    className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                   />
                 </div>
-              )}
+              </div>
 
               {loginError && (
                 <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
@@ -1787,7 +1802,7 @@ export default function App() {
                 ) : (
                   <ShieldCheck className="w-4 h-4" />
                 )}
-                Đăng nhập Tài khoản Chủ
+                Đăng nhập vào QuizMaster AI
               </button>
             </form>
           </div>
@@ -1796,7 +1811,7 @@ export default function App() {
     );
   }
 
-  return (
+return (
     <div className={darkMode ? 'dark' : ''}>
       <div className="min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200 flex flex-col">
         {/* ==================== HEADER GỌN GÀNG ==================== */}
@@ -2697,7 +2712,74 @@ export default function App() {
             </div>
           )}
 
-          {/* ---------- TAB 4: THỐNG KÊ & BẢNG XẾP HẠNG ---------- */}
+          {/* ---------- TAB QUẢN LÝ KHÁCH (CHỈ CHỦ) ---------- */}
+        {activeTab === 'quan-ly-khach' && userRole === 'owner' && (
+          <div className="space-y-5">
+            <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+              <h2 className="font-bold text-lg flex items-center gap-2">
+                <User className="w-5 h-5 text-indigo-500" /> Tạo tài khoản Khách mới
+              </h2>
+              <form onSubmit={handleCreateGuestAccount} className="grid sm:grid-cols-4 gap-3">
+                <input
+                  type="text"
+                  value={newGuestUser}
+                  onChange={(e) => setNewGuestUser(e.target.value)}
+                  placeholder="Tên đăng nhập (vd: sv01)"
+                  className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={newGuestPass}
+                  onChange={(e) => setNewGuestPass(e.target.value)}
+                  placeholder="Mật khẩu"
+                  className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={newGuestName}
+                  onChange={(e) => setNewGuestName(e.target.value)}
+                  placeholder="Tên hiển thị (tùy chọn)"
+                  className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm transition"
+                >
+                  + Tạo tài khoản
+                </button>
+              </form>
+            </section>
+
+            <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+              <h3 className="font-bold text-base">
+                Danh sách tài khoản Khách ({guestAccounts.length})
+              </h3>
+              {guestAccounts.length === 0 ? (
+                <p className="text-sm text-slate-500">Chưa có tài khoản khách nào.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {guestAccounts.map((acc) => (
+                    <div key={acc.id} className="py-3 flex items-center justify-between gap-3 text-sm">
+                      <div>
+                        <p className="font-bold">{acc.displayName || acc.username}</p>
+                        <p className="text-xs text-slate-500 font-mono">
+                          User: {acc.username} • Pass: {acc.password}
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => handleDeleteGuestAccount(acc.username)}
+                        className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        title="Xóa tài khoản"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}{/* ---------- TAB 4: THỐNG KÊ & BẢNG XẾP HẠNG ---------- */}
           {activeTab === 'thong-ke' && (
             <div className="space-y-5">
               {/* KPI Cards */}
