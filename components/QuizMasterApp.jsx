@@ -817,6 +817,7 @@ export default function App() {
 
   // Trạng thái đang làm bài
   const [activeQuiz, setActiveQuiz] = useState(null);
+const [quizViewMode, setQuizViewMode] = useState('scroll'); // 'scroll' (cuộn dọc) | 'single' (từng câu)
   // activeQuiz: { title, mode, useAI, questions: [], answers: { [qIdx]: optIdx }, currentIndex, elapsedSeconds, submitted, savedToLB }
   const [aiExplanations, setAiExplanations] = useState({}); // { [qId]: string }
   const [loadingAIExplain, setLoadingAIExplain] = useState(null); // qId
@@ -2549,6 +2550,13 @@ return (
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
+                     <button
+                        onClick={() => setQuizViewMode((m) => (m === 'scroll' ? 'single' : 'scroll'))}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-xs font-semibold hover:opacity-90 transition"
+                        title="Đổi kiểu hiển thị câu hỏi"
+                      >
+                        {quizViewMode === 'scroll' ? 'Chế độ: Cuộn dọc' : 'Chế độ: Từng câu'}
+                      </button>
                       <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-mono text-sm font-bold">
                         <Clock className="w-4 h-4 text-indigo-500" />
                         {formatTimer(activeQuiz.elapsedSeconds)}
@@ -2617,17 +2625,22 @@ return (
                     );
                   })()}
 
-                  {/* Thẻ câu hỏi hiện tại */}
-                  {(() => {
-                    const idx = activeQuiz.currentIndex;
-                    const q = activeQuiz.questions[idx];
+                  {/* Thẻ câu hỏi (Hỗ trợ cả Cuộn dọc & Từng câu) */}
+                  {(quizViewMode === 'scroll'
+                    ? activeQuiz.questions.map((q, idx) => ({ q, idx }))
+                    : [{ q: activeQuiz.questions[activeQuiz.currentIndex], idx: activeQuiz.currentIndex }]
+                  ).map(({ q, idx }) => {
                     if (!q) return null;
                     const userAns = activeQuiz.answers[idx];
                     const showFeedback = activeQuiz.submitted || (activeQuiz.mode === 'practice' && userAns !== undefined);
                     const badge = getLevelBadge(q.level);
 
                     return (
-                      <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+                      <section
+                        key={q.id + '-' + idx}
+                        id={`quiz-q-${idx}`}
+                        className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4 scroll-mt-28"
+                      >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2">
                             <span className="px-3 py-1 rounded-full bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-300 text-xs font-bold">
@@ -2683,7 +2696,7 @@ return (
                           })}
                         </div>
 
-                        {/* Hộp giải thích AI (tương phản cao ở chế độ tối) */}
+                        {/* Hộp giải thích AI */}
                         {showFeedback && activeQuiz.useAI && (
                           <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/70 text-amber-950 dark:text-amber-100 space-y-2">
                             <div className="flex items-center justify-between gap-2">
@@ -2704,36 +2717,38 @@ return (
                           </div>
                         )}
 
-                        {/* Điều hướng trước / sau */}
-                        <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
-                          <button
-                            onClick={() =>
-                              setActiveQuiz((prev) => ({
-                                ...prev,
-                                currentIndex: Math.max(0, prev.currentIndex - 1),
-                              }))
-                            }
-                            disabled={idx === 0}
-                            className="inline-flex items-center gap-1 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                          >
-                            <ChevronLeft className="w-4 h-4" /> Câu trước
-                          </button>
-                          <button
-                            onClick={() =>
-                              setActiveQuiz((prev) => ({
-                                ...prev,
-                                currentIndex: Math.min(prev.questions.length - 1, prev.currentIndex + 1),
-                              }))
-                            }
-                            disabled={idx === activeQuiz.questions.length - 1}
-                            className="inline-flex items-center gap-1 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold disabled:opacity-40 transition"
-                          >
-                            Câu tiếp <ChevronRight className="w-4 h-4" />
-                          </button>
-                        </div>
+                        {/* Điều hướng trước / sau (chỉ hiện ở chế độ từng câu) */}
+                        {quizViewMode === 'single' && (
+                          <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
+                            <button
+                              onClick={() =>
+                                setActiveQuiz((prev) => ({
+                                  ...prev,
+                                  currentIndex: Math.max(0, prev.currentIndex - 1),
+                                }))
+                              }
+                              disabled={idx === 0}
+                              className="inline-flex items-center gap-1 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                            >
+                              <ChevronLeft className="w-4 h-4" /> Câu trước
+                            </button>
+                            <button
+                              onClick={() =>
+                                setActiveQuiz((prev) => ({
+                                  ...prev,
+                                  currentIndex: Math.min(prev.questions.length - 1, prev.currentIndex + 1),
+                                }))
+                              }
+                              disabled={idx === activeQuiz.questions.length - 1}
+                              className="inline-flex items-center gap-1 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold disabled:opacity-40 transition"
+                            >
+                              Câu tiếp <ChevronRight className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
                       </section>
                     );
-                  })()}
+                  })}
 
                   {/* Bảng chọn nhanh câu hỏi */}
                   <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -2756,7 +2771,12 @@ return (
                         return (
                           <button
                             key={q.id + '-' + qi}
-                            onClick={() => setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }))}
+                           onClick={() => {
+  setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }));
+  if (quizViewMode === 'scroll') {
+    document.getElementById(`quiz-q-${qi}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}}
                             className={`w-9 h-9 rounded-lg text-xs font-bold border transition ${btnCls} ${
                               isCurr ? 'ring-2 ring-offset-2 ring-indigo-500 dark:ring-offset-slate-900' : ''
                             }`}
