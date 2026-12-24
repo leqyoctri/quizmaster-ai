@@ -746,6 +746,9 @@ function parseRawQuizText(rawInput, isHtml = false) {
 export default function App() {
   // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
   const [activeTab, setActiveTab] = useState('kho-de'); // 'kho-de' | 'nhap-de' | 'lam-bai' | 'thong-ke'
   const [clock, setClock] = useState(new Date());
   const [showScrollTop, setShowScrollTop] = useState(false);
@@ -818,6 +821,7 @@ export default function App() {
   // Trạng thái đang làm bài
   const [activeQuiz, setActiveQuiz] = useState(null);
 const [quizViewMode, setQuizViewMode] = useState('scroll'); // 'scroll' (cuộn dọc) | 'single' (từng câu)
+const [matrixPosition, setMatrixPosition] = useState('right'); // 'left' | 'right' | 'bottom'
   // activeQuiz: { title, mode, useAI, questions: [], answers: { [qIdx]: optIdx }, currentIndex, elapsedSeconds, submitted, savedToLB }
   const [aiExplanations, setAiExplanations] = useState({}); // { [qId]: string }
   const [loadingAIExplain, setLoadingAIExplain] = useState(null); // qId
@@ -2537,7 +2541,15 @@ return (
                   </button>
                 </div>
               ) : (
-                <div className="space-y-4">
+               <div
+                className={`space-y-4 ${
+                  matrixPosition === 'left'
+                    ? 'md:pl-48'
+                    : matrixPosition === 'right'
+                    ? 'md:pr-48'
+                    : 'pb-40'
+                }`}
+              >
                   {/* Thanh thông tin bài thi */}
                   <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -2751,42 +2763,90 @@ return (
                   })}
 
                   {/* Bảng chọn nhanh câu hỏi */}
-                  <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                    <p className="text-xs font-bold text-slate-600 dark:text-slate-400 mb-2.5">
-                      Chuyển nhanh câu hỏi
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {activeQuiz.questions.map((q, qi) => {
-                        const ans = activeQuiz.answers[qi];
-                        const isCurr = qi === activeQuiz.currentIndex;
-                        let btnCls = 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent';
-                        if (activeQuiz.submitted || (activeQuiz.mode === 'practice' && ans !== undefined)) {
-                          btnCls =
-                            ans === q.correctIndex
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-rose-600 text-white';
-                        } else if (ans !== undefined) {
-                          btnCls = 'bg-indigo-600 text-white';
-                        }
-                        return (
-                          <button
-                            key={q.id + '-' + qi}
-                           onClick={() => {
-  setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }));
-  if (quizViewMode === 'scroll') {
-    document.getElementById(`quiz-q-${qi}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
-}}
-                            className={`w-9 h-9 rounded-lg text-xs font-bold border transition ${btnCls} ${
-                              isCurr ? 'ring-2 ring-offset-2 ring-indigo-500 dark:ring-offset-slate-900' : ''
-                            }`}
-                          >
-                            {qi + 1}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
+                  {/* Thanh ma trận câu hỏi ghim (dời được Trái / Phải / Dưới) */}
+                  {(() => {
+                    const posClass =
+                      matrixPosition === 'left'
+                        ? 'fixed left-3 top-1/2 -translate-y-1/2 z-40 w-44 max-h-[68vh] overflow-y-auto'
+                        : matrixPosition === 'right'
+                        ? 'fixed right-3 top-1/2 -translate-y-1/2 z-40 w-44 max-h-[68vh] overflow-y-auto'
+                        : 'fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-36 overflow-y-auto';
+
+                    return (
+                      <aside
+                        className={`${posClass} p-3 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-2xl space-y-2`}
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1.5">
+                          <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                            Ma trận câu
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {[
+                              { id: 'left', label: 'Trái' },
+                              { id: 'bottom', label: 'Dưới' },
+                              { id: 'right', label: 'Phải' },
+                            ].map((p) => (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => setMatrixPosition(p.id)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
+                                  matrixPosition === p.id
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                }`}
+                                title={`Ghim thanh ma trận ở ${p.label}`}
+                              >
+                                {p.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div
+                          className={`grid gap-1.5 ${
+                            matrixPosition === 'bottom' ? 'grid-cols-8 sm:grid-cols-12' : 'grid-cols-4'
+                          }`}
+                        >
+                          {activeQuiz.questions.map((q, qi) => {
+                            const ans = activeQuiz.answers[qi];
+                            const isCurr = qi === activeQuiz.currentIndex;
+                            let btnCls =
+                              'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent';
+                            if (activeQuiz.submitted || (activeQuiz.mode === 'practice' && ans !== undefined)) {
+                              btnCls =
+                                ans === q.correctIndex
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-rose-600 text-white';
+                            } else if (ans !== undefined) {
+                              btnCls = 'bg-indigo-600 text-white';
+                            }
+                            return (
+                              <button
+                                key={q.id + '-' + qi}
+                                type="button"
+                                onClick={() => {
+                                  setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }));
+                                  if (quizViewMode === 'scroll') {
+                                    document
+                                      .getElementById(`quiz-q-${qi}`)
+                                      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                  }
+                                }}
+                                className={`h-8 rounded-lg text-xs font-bold border transition ${btnCls} ${
+                                  isCurr
+                                    ? 'ring-2 ring-offset-1 ring-indigo-500 dark:ring-offset-slate-900'
+                                    : ''
+                                }`}
+                              >
+                                {qi + 1}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </aside>
+                    );
+                  })()}
                 </div>
               )}
             </div>
