@@ -2007,27 +2007,29 @@ return (
             </div>
           </div>
 
-          {/* 4 Tab điều hướng */}
-          <nav className="max-w-6xl mx-auto px-2 sm:px-4 flex border-t border-slate-100 dark:border-slate-800/80">
-            {navTabs.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition ${
-                    isActive
-                      ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/30'
-                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          {/* 4 Tab điều hướng — ẩn hoàn toàn khi đang làm bài chưa nộp */}
+          {(!activeQuiz || activeQuiz.submitted) && (
+            <nav className="max-w-6xl mx-auto px-2 sm:px-4 flex border-t border-slate-100 dark:border-slate-800/80">
+              {navTabs.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition ${
+                      isActive
+                        ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/30'
+                        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
         </header>
 
         {/* ==================== NỘI DUNG CHÍNH ==================== */}
@@ -2529,8 +2531,8 @@ onClick={() =>
           )}
 
           {/* ---------- TAB 3: LÀM BÀI ---------- */}
-         {activeTab === 'thong-ke' && (!activeQuiz || activeQuiz.submitted) && (
-            <div>
+         {activeTab === 'lam-bai' && (
+  <div>
               {!activeQuiz ? (
                 <div className="p-10 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                   <PenTool className="w-10 h-10 mx-auto text-indigo-500 mb-2" />
@@ -2550,11 +2552,13 @@ onClick={() =>
               ) : (
                <div
                 className={`space-y-4 ${
-                  matrixPosition === 'left'
-                    ? 'md:pl-48'
+                  matrixPosition === 'top'
+                    ? 'pt-28 md:pt-32'
+                    : matrixPosition === 'left'
+                    ? 'md:pl-40'
                     : matrixPosition === 'right'
-                    ? 'md:pr-48'
-                    : 'pb-40'
+                    ? 'md:pr-40'
+                    : 'pb-32'
                 }`}
               >
                   {/* Thanh thông tin bài thi */}
@@ -2776,13 +2780,7 @@ onClick={() =>
                   {/* Bảng chọn nhanh câu hỏi */}
                  {/* Thanh ma trận câu hỏi nhỏ gọn + kéo lên đầu/cuối tự dàn ngang */}
                   {(() => {
-                    const isTop = matrixPosition === 'top'
-                    ? 'pt-28 md:pt-32'
-                    : matrixPosition === 'left'
-                    ? 'md:pl-40'
-                    : matrixPosition === 'right'
-                    ? 'md:pr-40'
-                    : 'pb-32';
+                    const isTop = matrixPosition === 'top';
                     const isBottom = matrixPosition === 'bottom';
                     const isHorizontal = isTop || isBottom;
                     const hasCustomPos = matrixCoords.x !== null && matrixCoords.y !== null;
