@@ -63,34 +63,40 @@ import {
 } from 'lucide-react';
 
 // ==========================================
-// 1. CẤU HÌNH FIREBASE (AN TOÀN CHO CẢ OFFLINE & ONLINE)
+// 1. CẤU HÌNH FIREBASE (ĐỌC TỪ VERCEL .ENV)
 // ==========================================
-const appId = typeof __app_id !== 'undefined' ? __app_id : 'quizmaster-ai-default';
+const appId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'quizmaster-ai-default';
 const DEFAULT_OWNER_PIN = '2026';
 let firebaseApp = null;
 let auth = null;
 let db = null;
 let isFirebaseConfigured = false;
+
 try {
-  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
-    const firebaseConfig = JSON.parse(__firebase_config);
-    if (firebaseConfig && firebaseConfig.apiKey) {
-      firebaseApp = initializeApp(firebaseConfig);
-      auth = getAuth(firebaseApp);
-      db = getFirestore(firebaseApp);
-      isFirebaseConfigured = true;
-    }
+  const firebaseConfig = {
+    apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+    authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+    projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+    storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+    messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+    appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
+  };
+
+  if (firebaseConfig.apiKey && firebaseConfig.projectId) {
+    firebaseApp = initializeApp(firebaseConfig);
+    auth = getAuth(firebaseApp);
+    db = getFirestore(firebaseApp);
+    isFirebaseConfigured = true;
   }
 } catch (err) {
+  console.error('Lỗi khởi tạo Firebase:', err);
   isFirebaseConfigured = false;
 }
-
 // ==========================================
 // 2. HÀM GỌI GEMINI API (CÓ EXPONENTIAL BACKOFF)
 // ==========================================
-const GEMINI_API_KEY = ''; // Canvas tự động cung cấp ở runtime khi để chuỗi rỗng
+const GEMINI_API_KEY = process.env.NEXT_PUBLIC_GEMINI_API_KEY || '';
 const GEMINI_MODEL = 'gemini-3-flash-preview';
-
 async function callGeminiWithBackoff(payload, retries = 3) {
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
   let delay = 1000;
