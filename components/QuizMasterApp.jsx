@@ -744,6 +744,7 @@ function parseRawQuizText(rawInput, isHtml = false) {
 // 5. COMPONENT CHÍNH
 // ==========================================
 export default function App() {
+const letters = ['A', 'B', 'C', 'D']
   // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
   useEffect(() => {
@@ -2512,7 +2513,7 @@ onClick={() =>
                                     : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                                 }`}
                               >
-                                {letters[oi]}. {opt}
+                                {LETTERS[oi]}. {opt}
                               </div>
                             ))}
                           </div>
@@ -2709,7 +2710,7 @@ onClick={() =>
   className={`w-full text-left p-3.5 rounded-xl border transition flex items-center justify-between gap-3 ${cls}`}
 >
                                 <div className="flex items-start gap-2.5">
-                                  <span className="font-bold shrink-0">{letters[oi]}.</span>
+                                  <span className="font-bold shrink-0">{LETTERS[oi]}.</span>
                                   <span>{opt}</span>
                                 </div>
                                 {showFeedback && isCorrect && (
@@ -3302,7 +3303,7 @@ onClick={() =>
                               : 'text-slate-600 dark:text-slate-300'
                           }
                         >
-                          {letters[oi]}. {opt}
+                          {LETTERS[oi]}. {opt}
                         </div>
                       ))}
                     </div>
