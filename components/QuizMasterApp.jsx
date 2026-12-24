@@ -824,7 +824,7 @@ const [quizViewMode, setQuizViewMode] = useState('scroll'); // 'scroll' (cuộn 
 const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại để chừa lề mặc định
   const [matrixCoords, setMatrixCoords] = useState({ x: null, y: null }); // tọa độ kéo thả tự do
   const [isDraggingMatrix, setIsDraggingMatrix] = useState(false);
-  const [matrixFontSize, setMatrixFontSize] = useState(12); // cỡ chữ trong ô ma trận (px)
+  const [quizFontSize, setQuizFontSize] = useState(16); // cỡ chữ câu hỏi & đáp án (px)
   const dragOffsetRef = useRef({ dx: 0, dy: 0 });
 
   // Xử lý kéo thả mượt trên cả chuột & cảm ứng điện thoại
@@ -844,12 +844,14 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     if (!isDraggingMatrix) return;
 
     const handleMove = (e) => {
-      const nextX = Math.max(8, Math.min(window.innerWidth - 120, e.clientX - dragOffsetRef.current.dx));
-      const nextY = Math.max(8, Math.min(window.innerHeight - 60, e.clientY - dragOffsetRef.current.dy));
+      const nextX = Math.max(8, Math.min(window.innerWidth - 100, e.clientX - dragOffsetRef.current.dx));
+      const nextY = Math.max(8, Math.min(window.innerHeight - 50, e.clientY - dragOffsetRef.current.dy));
       setMatrixCoords({ x: nextX, y: nextY });
 
-      // Tự động đổi sang hàng ngang khi kéo xuống vùng dưới (72% chiều cao màn hình)
-      if (nextY > window.innerHeight * 0.72) {
+      // Kéo lên đầu trang (< 18%) hoặc xuống cuối trang (> 75%) -> tự xếp hàng ngang
+      if (nextY < window.innerHeight * 0.18) {
+        setMatrixPosition('top');
+      } else if (nextY > window.innerHeight * 0.75) {
         setMatrixPosition('bottom');
       } else if (nextX < window.innerWidth / 2) {
         setMatrixPosition('left');
@@ -859,14 +861,13 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     };
 
     const handleUp = () => setIsDraggingMatrix(false);
-
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
     };
-  }, [isDraggingMatrix]); // 'left' | 'right' | 'bottom'
+  }, [isDraggingMatrix]); 
   // activeQuiz: { title, mode, useAI, questions: [], answers: { [qIdx]: optIdx }, currentIndex, elapsedSeconds, submitted, savedToLB }
   const [aiExplanations, setAiExplanations] = useState({}); // { [qId]: string }
   const [loadingAIExplain, setLoadingAIExplain] = useState(null); // qId
@@ -2099,37 +2100,7 @@ return (
                 </div>
 
                 {/* Ô mở đề nhanh bằng Mã chia sẻ (dùng được ngay trong khung Preview) */}
-                <form
-                  onSubmit={handleOpenByShareCode}
-                  className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100 dark:border-slate-800"
-                >
-                  <div className="relative flex-1">
-                    <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={shareCodeInput}
-                      onChange={(e) => setShareCodeInput(e.target.value)}
-                      placeholder="Nhập mã chia sẻ đề (ID) để mở đề..."
-                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 text-xs sm:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={isLoadingShareCode}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold disabled:opacity-50 transition shrink-0"
-                  >
-                    {isLoadingShareCode ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> Đang tải...
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-4 h-4" /> Mở đề bằng mã
-                      </>
-                    )}
-                  </button>
-                </form>
-              </section>
+                </section>
 
               {/* Danh sách câu hỏi khớp từ khóa tìm kiếm */}
               {searchQuery.trim() && (
@@ -2246,17 +2217,9 @@ return (
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => handleShareExam(exam)}
-                            className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                            title="Chia sẻ mã đề"
-                          >
-                            <Share2 className="w-4 h-4" />
-                          </button>
-                          {userRole === 'owner' && (
-                            <>
-                              <button
-                                onClick={() =>
+<button
+  type="button"                           
+onClick={() =>
                                   setEditExamModal({ id: exam.id, title: exam.title, subject: exam.subject })
                                 }
                                 className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
@@ -2270,9 +2233,7 @@ return (
                                 title="Xóa đề"
                               >
                                 <Trash2 className="w-4 h-4" />
-                              </button>
-                            </>
-                          )}
+                              </button>                  
                         </div>
                       </article>
                     );
@@ -2709,7 +2670,10 @@ return (
                           </div>
                         </div>
 
-                        <p className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 leading-relaxed">
+                        <p
+  style={{ fontSize: `${quizFontSize}px` }}
+  className="font-semibold text-slate-900 dark:text-slate-100 leading-relaxed"
+>
                           {q.question}
                         </p>
 
@@ -2734,10 +2698,11 @@ return (
 
                             return (
                               <button
-                                key={oi}
-                                onClick={() => handleSelectOption(idx, oi)}
-                                className={`w-full text-left p-3.5 rounded-xl border transition flex items-center justify-between gap-3 text-sm sm:text-base ${cls}`}
-                              >
+  key={oi}
+  style={{ fontSize: `${Math.max(12, quizFontSize - 1)}px` }}
+  onClick={() => handleSelectOption(idx, oi)}
+  className={`w-full text-left p-3.5 rounded-xl border transition flex items-center justify-between gap-3 ${cls}`}
+>
                                 <div className="flex items-start gap-2.5">
                                   <span className="font-bold shrink-0">{letters[oi]}.</span>
                                   <span>{opt}</span>
@@ -2808,68 +2773,60 @@ return (
                   })}
 
                   {/* Bảng chọn nhanh câu hỏi */}
-                 {/* Thanh ma trận câu hỏi kéo thả tự do + tự dàn ngang + chỉnh cỡ chữ */}
+                 {/* Thanh ma trận câu hỏi nhỏ gọn + kéo lên đầu/cuối tự dàn ngang */}
                   {(() => {
-                    const isHorizontal = matrixPosition === 'bottom';
+                    const isTop = matrixPosition === 'top';
+                    const isBottom = matrixPosition === 'bottom';
+                    const isHorizontal = isTop || isBottom;
                     const hasCustomPos = matrixCoords.x !== null && matrixCoords.y !== null;
-                    const boxSize = Math.max(26, matrixFontSize * 2.4);
 
                     const customStyle = hasCustomPos
-                      ? {
-                          left: isHorizontal ? '50%' : `${matrixCoords.x}px`,
-                          top: isHorizontal ? 'auto' : `${matrixCoords.y}px`,
-                          bottom: isHorizontal ? '12px' : 'auto',
-                          transform: isHorizontal ? 'translateX(-50%)' : 'none',
-                        }
+                      ? isTop
+                        ? { left: '50%', top: '112px', bottom: 'auto', transform: 'translateX(-50%)' }
+                        : isBottom
+                        ? { left: '50%', top: 'auto', bottom: '10px', transform: 'translateX(-50%)' }
+                        : { left: `${matrixCoords.x}px`, top: `${matrixCoords.y}px`, bottom: 'auto', transform: 'none' }
                       : undefined;
 
-                    const posClass = hasCustomPos
-                      ? isHorizontal
-                        ? 'fixed z-40 w-[94vw] max-w-3xl max-h-40 overflow-y-auto'
-                        : 'fixed z-40 w-48 max-h-[68vh] overflow-y-auto'
+                    const posClass = isTop
+                      ? 'fixed top-28 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-28 overflow-y-auto'
+                      : isBottom
+                      ? 'fixed bottom-2.5 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-28 overflow-y-auto'
                       : matrixPosition === 'left'
-                      ? 'fixed left-3 top-1/2 -translate-y-1/2 z-40 w-48 max-h-[68vh] overflow-y-auto'
-                      : matrixPosition === 'right'
-                      ? 'fixed right-3 top-1/2 -translate-y-1/2 z-40 w-48 max-h-[68vh] overflow-y-auto'
-                      : 'fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-40 overflow-y-auto';
+                      ? 'fixed left-2 top-1/2 -translate-y-1/2 z-40 w-36 max-h-[65vh] overflow-y-auto'
+                      : 'fixed right-2 top-1/2 -translate-y-1/2 z-40 w-36 max-h-[65vh] overflow-y-auto';
 
                     return (
                       <aside
                         style={customStyle}
-                        className={`${posClass} p-3 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur border ${
+                        className={`${posClass} p-2 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur border ${
                           isDraggingMatrix
                             ? 'border-indigo-500 ring-2 ring-indigo-500/30'
                             : 'border-slate-200 dark:border-slate-700'
-                        } shadow-2xl space-y-2 select-none`}
+                        } shadow-xl space-y-1.5 select-none`}
                       >
-                        {/* Thanh tiêu đề dùng để nắm kéo di chuyển */}
                         <div
                           onPointerDown={handleMatrixPointerDown}
-                          className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1.5 cursor-move touch-none"
-                          title="Giữ và kéo để di chuyển thanh ma trận (kéo xuống dưới để xếp hàng ngang)"
+                          className="flex items-center justify-between gap-1 border-b border-slate-100 dark:border-slate-800 pb-1 cursor-move touch-none"
+                          title="Kéo lên đầu/xuống cuối để xếp hàng ngang"
                         >
-                          <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                            ⋮⋮ Ma trận
+                          <span className="text-[10px] font-bold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            ⋮⋮ Câu
                           </span>
-
-                          {/* Nút tăng / giảm cỡ chữ */}
-                          <div
-                            className="flex items-center gap-1"
-                            onPointerDown={(e) => e.stopPropagation()}
-                          >
+                          <div className="flex items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
                             <button
                               type="button"
-                              onClick={() => setMatrixFontSize((s) => Math.max(9, s - 1))}
-                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
-                              title="Giảm cỡ chữ"
+                              onClick={() => setQuizFontSize((s) => Math.max(12, s - 1))}
+                              className="px-1 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                              title="Giảm cỡ chữ câu hỏi & đáp án"
                             >
                               A-
                             </button>
                             <button
                               type="button"
-                              onClick={() => setMatrixFontSize((s) => Math.min(20, s + 1))}
-                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
-                              title="Tăng cỡ chữ"
+                              onClick={() => setQuizFontSize((s) => Math.min(26, s + 1))}
+                              className="px-1 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                              title="Tăng cỡ chữ câu hỏi & đáp án"
                             >
                               A+
                             </button>
@@ -2877,22 +2834,21 @@ return (
                               type="button"
                               onClick={() => {
                                 setMatrixCoords({ x: null, y: null });
-                                setMatrixPosition(isHorizontal ? 'right' : 'bottom');
+                                setMatrixPosition(isHorizontal ? 'right' : 'top');
                               }}
-                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
-                              title="Đổi nhanh Dọc / Ngang"
+                              className="px-1 py-0.5 rounded text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                              title="Đổi nhanh Dọc / Đầu trang"
                             >
                               {isHorizontal ? 'Dọc' : 'Ngang'}
                             </button>
                           </div>
                         </div>
 
-                        {/* Danh sách ô số câu hỏi */}
                         <div
                           className={
                             isHorizontal
-                              ? 'flex flex-wrap gap-1.5 justify-center'
-                              : 'grid grid-cols-4 gap-1.5'
+                              ? 'flex flex-wrap gap-1 justify-center'
+                              : 'grid grid-cols-5 gap-1'
                           }
                         >
                           {activeQuiz.questions.map((q, qi) => {
@@ -2912,11 +2868,6 @@ return (
                               <button
                                 key={q.id + '-' + qi}
                                 type="button"
-                                style={{
-                                  fontSize: `${matrixFontSize}px`,
-                                  minWidth: isHorizontal ? `${boxSize}px` : '100%',
-                                  height: `${boxSize}px`,
-                                }}
                                 onClick={() => {
                                   setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }));
                                   if (quizViewMode === 'scroll') {
@@ -2925,10 +2876,10 @@ return (
                                       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                                   }
                                 }}
-                                className={`rounded-lg font-bold border transition flex items-center justify-center ${btnCls} ${
-                                  isCurr
-                                    ? 'ring-2 ring-offset-1 ring-indigo-500 dark:ring-offset-slate-900'
-                                    : ''
+                                className={`h-6 ${
+                                  isHorizontal ? 'min-w-[26px] px-1' : 'w-full'
+                                } rounded text-[10px] font-bold border transition flex items-center justify-center ${btnCls} ${
+                                  isCurr ? 'ring-2 ring-indigo-500' : ''
                                 }`}
                               >
                                 {qi + 1}
@@ -3429,90 +3380,6 @@ return (
             </div>
           </div>
         )}
-
-        {/* ==================== MODAL CHIA SẺ ĐỀ (ĐỒNG BỘ FIREBASE + COPY DỰ PHÒNG) ==================== */}
-        {shareModal && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <div className="w-9 h-9 rounded-xl bg-indigo-100 dark:bg-indigo-900/50 text-indigo-600 dark:text-indigo-300 flex items-center justify-center">
-                    <Link2 className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">Chia sẻ đề thi</h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
-                      {shareModal.title}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  onClick={() => setShareModal(null)}
-                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-300"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              {shareModal.loading ? (
-                <div className="py-6 flex flex-col items-center gap-2 text-indigo-600 dark:text-indigo-400">
-                  <Loader2 className="w-6 h-6 animate-spin" />
-                  <p className="text-sm font-medium">Đang tạo mã di động cho đề thi...</p>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="text-xs px-3 py-2 rounded-xl border bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200">
-                    Sao chép <strong>Mã di động (QM1:...)</strong> bên dưới và gửi cho bạn bè. Dán vào ô <strong>Nhập mã chia sẻ đề</strong> để mở ngay mọi lúc, mọi nơi.
-                  </div>
-
-                  {/* Mã di động tự chứa (QM1:...) - hoạt động mọi lúc kể cả offline/đổi phiên */}
-                  {shareModal.portableCode && (
-                    <div className="space-y-2">
-                      <label className="text-[11px] font-bold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
-                        Mã di động (luôn mở được mọi nơi)
-                      </label>
-                      <textarea
-                        readOnly
-                        rows={4}
-                        value={shareModal.portableCode}
-                        onFocus={(e) => e.target.select()}
-                        className="w-full px-3 py-2.5 rounded-xl border-2 border-indigo-400 dark:border-indigo-600 bg-indigo-50/50 dark:bg-slate-950 text-indigo-900 dark:text-indigo-200 text-[11px] font-mono font-bold break-all focus:outline-none"
-                      />
-                      <button
-                        onClick={() => {
-                          handleCopyFallback(shareModal.portableCode);
-                          setCopiedPortable(true);
-                          setTimeout(() => setCopiedPortable(false), 2500);
-                        }}
-                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition"
-                      >
-                        {copiedPortable ? (
-                          <>
-                            <Check className="w-4 h-4" /> Đã copy toàn bộ mã di động
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-4 h-4" /> Copy toàn bộ mã di động
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <button
-                  onClick={() => setShareModal(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-sm font-semibold"
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* ==================== TOAST THÔNG BÁO ==================== */}
         {toast && (
           <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-xs sm:text-sm font-semibold shadow-xl flex items-center gap-2 max-w-[90vw]">
