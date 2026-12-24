@@ -924,7 +924,6 @@ export default function App() {
     if (file) processUploadedFile(file);
   };
 
-  const handleParseText = async () => {
    const handleParseText = async () => {
     if (!rawText.trim()) {
       showToast('Vui lòng dán nội dung đề thi trước!', 'error');
