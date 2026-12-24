@@ -283,7 +283,8 @@ ${rawText}`;
     question: String(q.question || '').trim(),
     options: Array.isArray(q.options) && q.options.length >= 2 ? q.options.map(String) : ['A', 'B', 'C', 'D'],
     correctIndex: typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < (q.options?.length || 4) ? q.correctIndex : 0,
-    level: ['nb', 'th', 'vd'].includes(q.level) ? q.level : 'nb',
+    level: null,
+levelClassified: false,
     explanation: String(q.explanation || '').trim(),
     hasDetectedAnswer: true,
     detectedBy: q.detectedBy || 'ai',
@@ -684,7 +685,8 @@ function parseRawQuizText(rawInput, isHtml = false) {
         correctIndex: 0,
         hasDetectedAnswer: false,
         detectedBy: null, // 'bold' | 'italic' | 'highlight' | 'asterisk' | 'key' | 'ai'
-        level: 'nb',
+        level: null,
+levelClassified: false,
         explanation: '',
       };
       continue;
@@ -745,7 +747,7 @@ function parseRawQuizText(rawInput, isHtml = false) {
 // ==========================================
 const LETTERS = ['A', 'B', 'C', 'D'];
 export default function App() {
-  // Giao diện & điều hướng
+    // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -802,6 +804,7 @@ export default function App() {
   const [previewExam, setPreviewExam] = useState(null);
   const [editExamModal, setEditExamModal] = useState(null); // { id, title, subject }
   const [deleteExamModal, setDeleteExamModal] = useState(null);
+  const [confirmQuizAction, setConfirmQuizAction] = useState(null); // 'submit' | 'exit'
   const [configModal, setConfigModal] = useState(null); // { title, questions: [] }
   const [shareModal, setShareModal] = useState(null); // { title, url, shareId, portableCode, isOnlineSaved, loading }
   const [localSharedExams, setLocalSharedExams] = useState({});
@@ -892,6 +895,66 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   const [importTitle, setImportTitle] = useState('');
   const [importSubject, setImportSubject] = useState('Toán học');
   const [draftQuestions, setDraftQuestions] = useState([]);
+  const [isClassifyingLevels, setIsClassifyingLevels] = useState(false);
+
+  const handleClassifyDraftLevels = async () => {
+    if (draftQuestions.length === 0 || isClassifyingLevels) return;
+    setIsClassifyingLevels(true);
+    try {
+      const chunkSize = 25;
+      const updated = [...draftQuestions];
+
+      for (let start = 0; start < updated.length; start += chunkSize) {
+        const slice = updated.slice(start, start + chunkSize);
+        const payload = {
+          contents: [{
+            parts: [{
+              text: `Phân loại từng câu hỏi sau vào đúng 1 mức độ: "nb" (Nhận biết), "th" (Thông hiểu), "vd" (Vận dụng). Chỉ trả về JSON array gồm { index, level } theo đúng index đầu vào.\n${JSON.stringify(
+                slice.map((q, i) => ({ index: i, question: q.question, options: q.options }))
+              )}`,
+            }],
+          }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  index: { type: 'INTEGER' },
+                  level: { type: 'STRING' },
+                },
+                propertyOrdering: ['index', 'level'],
+              },
+            },
+          },
+        };
+
+        const res = await callGeminiWithBackoff(payload);
+        const raw = res?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const list = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(list)) {
+          list.forEach((item) => {
+            const targetIdx = start + Number(item.index);
+            if (updated[targetIdx] && ['nb', 'th', 'vd'].includes(item.level)) {
+              updated[targetIdx] = {
+                ...updated[targetIdx],
+                level: item.level,
+                levelClassified: true,
+              };
+            }
+          });
+        }
+      }
+
+      setDraftQuestions(updated);
+      showToast('Đã phân loại xong Nhận biết / Thông hiểu / Vận dụng!', 'success');
+    } catch (err) {
+      showToast('Không thể phân loại mức độ lúc này. Vui lòng thử lại.', 'error');
+    } finally {
+      setIsClassifyingLevels(false);
+    }
+  };
   const fileInputRef = useRef(null);
   const processUploadedFile = async (file) => {
     if (!file) return;
@@ -2469,11 +2532,28 @@ onClick={() =>
                       Xem trước ({draftQuestions.length} câu hỏi sẵn sàng lưu)
                     </h3>
                     <button
-                      onClick={saveDraftExam}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition"
-                    >
-                      <Save className="w-4 h-4" /> Lưu vào Kho Đề
-                    </button>
+  type="button"
+  onClick={handleClassifyDraftLevels}
+  disabled={isClassifyingLevels}
+  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold disabled:opacity-50 transition"
+>
+  {isClassifyingLevels ? (
+    <>
+      <Loader2 className="w-4 h-4 animate-spin" /> Đang phân loại...
+    </>
+  ) : (
+    <>
+      <Sparkles className="w-4 h-4" /> Phân loại NB / TH / VD
+    </>
+  )}
+</button>
+<button
+  type="button"
+  onClick={saveDraftExam}
+  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition"
+>
+  <Save className="w-4 h-4" /> Lưu vào Kho Đề
+</button>
                   </div>
 
                   <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
@@ -2488,9 +2568,11 @@ onClick={() =>
                             <span className="font-bold text-indigo-600 dark:text-indigo-400">
                               Câu {idx + 1}:
                             </span>
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}>
-                              {badge.label}
-                            </span>
+                           {q.levelClassified && q.level && (
+  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}>
+    {badge.label}
+  </span>
+)}
                             {q.detectedBy && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
                                 {q.detectedBy === 'bold' && 'In đậm'}
@@ -2587,14 +2669,14 @@ onClick={() =>
                       </span>
                       {!activeQuiz.submitted ? (
                         <button
-                          onClick={submitQuiz}
+                          onClick={() => setConfirmQuizAction('submit')}
                           className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition"
                         >
                           Nộp bài
                         </button>
                       ) : (
                         <button
-                          onClick={() => setActiveQuiz(null)}
+                         onClick={() => setConfirmQuizAction('exit')}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold"
                         >
                           <RotateCcw className="w-3.5 h-3.5" /> Thoát
@@ -3383,7 +3465,52 @@ onClick={() =>
             </div>
           </div>
         )}
-        {/* ==================== TOAST THÔNG BÁO ==================== */}
+      {/* ==================== MODAL XÁC NHẬN NỘP / THOÁT BÀI ==================== */}
+        {confirmQuizAction && activeQuiz && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">
+                    {confirmQuizAction === 'submit' ? 'Xác nhận nộp bài?' : 'Xác nhận thoát bài?'}
+                  </h3>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+                    {confirmQuizAction === 'submit'
+                      ? `Bạn đã làm ${Object.keys(activeQuiz.answers).length}/${activeQuiz.questions.length} câu. Sau khi nộp sẽ chấm điểm và khóa sửa đáp án.`
+                      : 'Bạn có chắc muốn thoát khỏi màn hình làm bài hiện tại không?'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmQuizAction(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-sm font-semibold"
+                >
+                  Ở lại
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = confirmQuizAction;
+                    setConfirmQuizAction(null);
+                    if (action === 'submit') submitQuiz();
+                    else setActiveQuiz(null);
+                  }}
+                  className={`px-4 py-2 rounded-xl text-white text-sm font-semibold ${
+                    confirmQuizAction === 'submit'
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-rose-600 hover:bg-rose-500'
+                  }`}
+                >
+                  {confirmQuizAction === 'submit' ? 'Chắc chắn nộp' : 'Chắc chắn thoát'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+  {/* ==================== TOAST THÔNG BÁO ==================== */}
         {toast && (
           <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-xs sm:text-sm font-semibold shadow-xl flex items-center gap-2 max-w-[90vw]">
             {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 dark:text-emerald-600 shrink-0" />}
