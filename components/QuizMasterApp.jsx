@@ -1128,10 +1128,28 @@ export default function App() {
       showToast('Không thể xóa tài khoản.', 'error');
     }
   };
+  // Chủ bật/tắt môn học được phép xem cho từng tài khoản Khách
+  const handleToggleGuestSubject = async (acc, subject) => {
+    if (!isFirebaseConfigured || !db) return;
+    const current = Array.isArray(acc.allowedSubjects) ? acc.allowedSubjects : [];
+    const updated = current.includes(subject)
+      ? current.filter((s) => s !== subject)
+      : [...current, subject];
+    try {
+      await updateDoc(
+        doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', acc.username),
+        { allowedSubjects: updated }
+      );
+      showToast(`Đã cập nhật quyền môn học cho "${acc.username}"!`, 'success');
+    } catch (err) {
+      showToast('Không thể cập nhật quyền môn học.', 'error');
+    }
+  };
 
-  const handleLogoutRole = () => {
+ const handleLogoutRole = () => {
     setUserRole(null);
     setCurrentUsername('');
+    setAllowedSubjects([]); 
     setLoginUsername('');
     setLoginPassword('');
     setLoginError('');
@@ -1204,6 +1222,10 @@ export default function App() {
   const filteredExams = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return exams.filter((exam) => {
+       // Nếu là Khách và đã được giới hạn môn -> chỉ hiện môn nằm trong allowedSubjects
+      if (userRole === 'guest' && allowedSubjects.length > 0 && !allowedSubjects.includes(exam.subject)) {
+        return false;
+      }
       const matchSubject = subjectFilter === 'Tất cả môn học' || exam.subject === subjectFilter;
       if (!matchSubject) return false;
       if (!q) return true;
@@ -2765,6 +2787,53 @@ return (
                         <p className="text-xs text-slate-500 font-mono">
                           User: {acc.username} • Pass: {acc.password}
                         </p>
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                        {allSubjects
+                          .filter((s) => s !== 'Tất cả môn học')
+                          .map((sub) => {
+                            const isAllowed =
+                              Array.isArray(acc.allowedSubjects) &&
+                              acc.allowedSubjects.includes(sub);
+                            return (
+                              <button
+                                key={sub}
+                                type="button"
+                                onClick={() => handleToggleGuestSubject(acc, sub)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                                  isAllowed
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {isAllowed ? '✓ ' : '+ '}
+                                {sub}
+                              </button>
+                            );
+                          })}
+                        <span className="text-[10px] text-slate-400 self-center ml-1">
+                          {!acc.allowedSubjects || acc.allowedSubjects.length === 0
+                            ? '(Đang cho xem tất cả)'
+                            : '(Chỉ xem môn màu xanh)'}
+                        </span>
+                      </div>
+
+                      <div className="flex gap-2 mt-2">
+                        <input
+                          type="text"
+                          placeholder="Gõ tên môn tự đặt rồi nhấn Enter (vd: Giải phẫu)..."
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const val = e.currentTarget.value.trim();
+                              if (val) {
+                                handleToggleGuestSubject(acc, val);
+                                e.currentTarget.value = '';
+                              }
+                            }
+                          }}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                        />
+                       </div>
                       </div>
                       <button
                         onClick={() => handleDeleteGuestAccount(acc.username)}
