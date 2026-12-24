@@ -235,6 +235,60 @@ ${JSON.stringify(payloadQuestions)}`;
   if (!text) throw new Error('Không nhận được phản hồi từ Gemini AI');
   return JSON.parse(text);
 }
+// Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
+async function parseAndAnalyzeQuizWithGemini(rawText) {
+  const prompt = `Bạn là chuyên gia số hóa đề thi trắc nghiệm. Hãy đọc toàn bộ văn bản đề thi dưới đây và trích xuất thành danh sách câu hỏi chuẩn JSON.
+
+Yêu cầu bắt buộc:
+1. Nhận diện mọi định dạng câu hỏi (Câu 1, 1., 1), có hoặc không có tiêu đề, đáp án nằm dọc hoặc nằm ngang cùng 1 dòng).
+2. Tự nhận diện đáp án đúng từ: dấu *, in đậm, gạch chân, dòng "Đáp án: X", HOẶC bảng đáp án ở cuối văn bản. Nếu câu nào hoàn toàn không có đáp án sẵn, hãy dùng kiến thức chuyên môn để chọn đáp án đúng nhất.
+3. Bỏ toàn bộ ký hiệu đầu đáp án (như A., B., *A., 1.) khỏi nội dung options.
+4. Phân loại chính xác level: "nb" (Nhận biết), "th" (Thông hiểu), "vd" (Vận dụng).
+5. Viết explanation ngắn gọn (2-3 câu): giải thích tại sao đúng, mẹo nhớ nhanh hoặc phân biệt với đáp án dễ nhầm.
+
+Văn bản đề thi:
+${rawText}`;
+
+  const payload = {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            question: { type: 'STRING' },
+            options: { type: 'ARRAY', items: { type: 'STRING' } },
+            correctIndex: { type: 'INTEGER' },
+            level: { type: 'STRING' },
+            explanation: { type: 'STRING' },
+            detectedBy: { type: 'STRING' },
+          },
+          propertyOrdering: ['question', 'options', 'correctIndex', 'level', 'explanation', 'detectedBy'],
+        },
+      },
+    },
+  };
+
+  const result = await callGeminiWithBackoff(payload);
+  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error('Gemini không trả về dữ liệu phân tích.');
+
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error('Dữ liệu AI trả về không đúng định dạng mảng.');
+
+  return parsed.map((q, idx) => ({
+    id: `smart-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    question: String(q.question || '').trim(),
+    options: Array.isArray(q.options) && q.options.length >= 2 ? q.options.map(String) : ['A', 'B', 'C', 'D'],
+    correctIndex: typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < (q.options?.length || 4) ? q.correctIndex : 0,
+    level: ['nb', 'th', 'vd'].includes(q.level) ? q.level : 'nb',
+    explanation: String(q.explanation || '').trim(),
+    hasDetectedAnswer: true,
+    detectedBy: q.detectedBy || 'ai',
+  }));
+} 
 
 // Tải thư viện ngoài động (mammoth cho .docx, pdf.js cho .pdf)
 function loadExternalScript(src) {
@@ -698,7 +752,9 @@ export default function App() {
 
  // Đăng nhập & phân quyền Chủ / Khách (Bắt buộc tài khoản + mật khẩu)
   const [userRole, setUserRole] = useState(null); // null | 'owner' | 'guest'
-  const [currentUsername, setCurrentUsername] = useState(''); // tên tài khoản đang đăng nhập
+  const [currentUsername, setCurrentUsername] = useState('');
+  const [allowedSubjects, setAllowedSubjects] = useState([]);
+// tên tài khoản đang đăng nhập
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
@@ -869,50 +925,32 @@ export default function App() {
   };
 
   const handleParseText = async () => {
-    let parsed = parseRawQuizText(rawText, false);
-    if (parsed.length === 0) {
-      showToast('Chưa tìm thấy câu hỏi hợp lệ. Mẫu: "Câu 1: ... A. ... B. ... C. ... D. ... Đáp án: A"', 'error');
+   const handleParseText = async () => {
+    if (!rawText.trim()) {
+      showToast('Vui lòng dán nội dung đề thi trước!', 'error');
       return;
     }
-
-    const missingIndices = parsed
-      .map((q, i) => (!q.hasDetectedAnswer ? i : -1))
-      .filter((i) => i !== -1);
-
-    if (missingIndices.length > 0) {
-      setIsParsingFile(true);
-      try {
-        const aiResults = await detectMissingAnswersWithGemini(missingIndices.map((i) => parsed[i]));
-        const mapByLocalIdx = {};
-        aiResults.forEach((r) => {
-          if (typeof r.index === 'number') mapByLocalIdx[r.index] = r;
-        });
-        parsed = parsed.map((q, globalIdx) => {
-          const localIdx = missingIndices.indexOf(globalIdx);
-          if (localIdx !== -1 && mapByLocalIdx[localIdx]) {
-            const r = mapByLocalIdx[localIdx];
-            return {
-              ...q,
-              correctIndex: typeof r.correctIndex === 'number' && r.correctIndex >= 0 && r.correctIndex <= 3 ? r.correctIndex : q.correctIndex,
-              level: ['nb', 'th', 'vd'].includes(r.level) ? r.level : q.level,
-              explanation: q.explanation || r.explanation || '',
-              hasDetectedAnswer: true,
-              detectedBy: 'ai',
-            };
-          }
-          return q;
-        });
-        showToast(`Đã tách ${parsed.length} câu (AI tự nhận diện ${missingIndices.length} đáp án)!`, 'success');
-      } catch (err) {
-        showToast(`Đã tách ${parsed.length} câu hỏi.`, 'success');
-      } finally {
-        setIsParsingFile(false);
+    setIsParsingFile(true);
+    try {
+      const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
+      if (smartQuestions.length > 0) {
+        setDraftQuestions(smartQuestions);
+        showToast(`✨ AI đã phân tích thông minh ${smartQuestions.length} câu hỏi!`, 'success');
+        return;
       }
-    } else {
-      showToast(`Đã tách thành công ${parsed.length} câu hỏi!`, 'success');
+    } catch (err) {
+      showToast('AI bận, đang chuyển sang bộ tách tự động cơ bản...', 'info');
+    } finally {
+      setIsParsingFile(false);
     }
 
+    const parsed = parseRawQuizText(rawText, false);
+    if (parsed.length === 0) {
+      showToast('Chưa tìm thấy câu hỏi hợp lệ.', 'error');
+      return;
+    }
     setDraftQuestions(parsed);
+    showToast(`Đã tách cơ bản ${parsed.length} câu hỏi.`, 'success');
   };
 
   // Đồng hồ thời gian thực & trạng thái mạng
@@ -1073,9 +1111,10 @@ export default function App() {
         const snap = await getDoc(
           doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', uname)
         );
-        if (snap.exists() && snap.data().password === pwd) {
+       if (snap.exists() && snap.data().password === pwd) {
           setUserRole('guest');
           setCurrentUsername(snap.data().username);
+          setAllowedSubjects(Array.isArray(snap.data().allowedSubjects) ? snap.data().allowedSubjects : []);
           setActiveTab('kho-de');
           showToast(`Chào mừng ${snap.data().displayName || uname}!`, 'success');
           return;
@@ -1222,8 +1261,8 @@ export default function App() {
   const filteredExams = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return exams.filter((exam) => {
-       // Nếu là Khách và đã được giới hạn môn -> chỉ hiện môn nằm trong allowedSubjects
-      if (userRole === 'guest' && allowedSubjects.length > 0 && !allowedSubjects.includes(exam.subject)) {
+       // Nếu là Khách -> chỉ hiện đề thuộc môn đã được Chủ cấp quyền
+      if (userRole === 'guest' && !allowedSubjects.includes(exam.subject)) {
         return false;
       }
       const matchSubject = subjectFilter === 'Tất cả môn học' || exam.subject === subjectFilter;
@@ -1238,7 +1277,7 @@ export default function App() {
       );
       return inTitle || inSubject || inQuestions;
     });
-  }, [exams, subjectFilter, searchQuery]);
+  }, [exams, subjectFilter, searchQuery, userRole, allowedSubjects]);
 
   // Các câu hỏi khớp từ khóa để hiển thị trực tiếp
   const matchedQuestions = useMemo(() => {
@@ -2812,7 +2851,7 @@ return (
                           })}
                         <span className="text-[10px] text-slate-400 self-center ml-1">
                           {!acc.allowedSubjects || acc.allowedSubjects.length === 0
-                            ? '(Đang cho xem tất cả)'
+                            ? '(Chưa được xem môn nào)'
                             : '(Chỉ xem môn màu xanh)'}
                         </span>
                       </div>
