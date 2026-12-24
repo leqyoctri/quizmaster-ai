@@ -743,8 +743,8 @@ function parseRawQuizText(rawInput, isHtml = false) {
 // ==========================================
 // 5. COMPONENT CHÍNH
 // ==========================================
+const LETTERS = ['A', 'B', 'C', 'D'];
 export default function App() {
-const letters = ['A', 'B', 'C', 'D']
   // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
   useEffect(() => {
@@ -779,7 +779,7 @@ const letters = ['A', 'B', 'C', 'D']
 
   // Firebase state
   const [user, setUser] = useState(null);
-  const [isOnline, setIsOnline] = useState(navigator.onLine);
+ const [isOnline, setIsOnline] = useState(true);
   const [leaderboard, setLeaderboard] = useState(INITIAL_LEADERBOARD);
   const [playerName, setPlayerName] = useState('Thí sinh');
 
@@ -2144,7 +2144,7 @@ return (
                                     : ''
                                 }
                               >
-                                {letters[idx]}. <HighlightText text={opt} query={searchQuery} />
+                                {LETTERS[idx]}. <HighlightText text={opt} query={searchQuery} />
                               </div>
                             ))}
                           </div>
