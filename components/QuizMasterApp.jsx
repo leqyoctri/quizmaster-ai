@@ -821,7 +821,52 @@ export default function App() {
   // Trạng thái đang làm bài
   const [activeQuiz, setActiveQuiz] = useState(null);
 const [quizViewMode, setQuizViewMode] = useState('scroll'); // 'scroll' (cuộn dọc) | 'single' (từng câu)
-const [matrixPosition, setMatrixPosition] = useState('right'); // 'left' | 'right' | 'bottom'
+const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại để chừa lề mặc định
+  const [matrixCoords, setMatrixCoords] = useState({ x: null, y: null }); // tọa độ kéo thả tự do
+  const [isDraggingMatrix, setIsDraggingMatrix] = useState(false);
+  const [matrixFontSize, setMatrixFontSize] = useState(12); // cỡ chữ trong ô ma trận (px)
+  const dragOffsetRef = useRef({ dx: 0, dy: 0 });
+
+  // Xử lý kéo thả mượt trên cả chuột & cảm ứng điện thoại
+  const handleMatrixPointerDown = (e) => {
+    const panel = e.currentTarget.closest('aside');
+    if (!panel) return;
+    const rect = panel.getBoundingClientRect();
+    dragOffsetRef.current = {
+      dx: e.clientX - rect.left,
+      dy: e.clientY - rect.top,
+    };
+    setIsDraggingMatrix(true);
+    setMatrixCoords({ x: rect.left, y: rect.top });
+  };
+
+  useEffect(() => {
+    if (!isDraggingMatrix) return;
+
+    const handleMove = (e) => {
+      const nextX = Math.max(8, Math.min(window.innerWidth - 120, e.clientX - dragOffsetRef.current.dx));
+      const nextY = Math.max(8, Math.min(window.innerHeight - 60, e.clientY - dragOffsetRef.current.dy));
+      setMatrixCoords({ x: nextX, y: nextY });
+
+      // Tự động đổi sang hàng ngang khi kéo xuống vùng dưới (72% chiều cao màn hình)
+      if (nextY > window.innerHeight * 0.72) {
+        setMatrixPosition('bottom');
+      } else if (nextX < window.innerWidth / 2) {
+        setMatrixPosition('left');
+      } else {
+        setMatrixPosition('right');
+      }
+    };
+
+    const handleUp = () => setIsDraggingMatrix(false);
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+  }, [isDraggingMatrix]); // 'left' | 'right' | 'bottom'
   // activeQuiz: { title, mode, useAI, questions: [], answers: { [qIdx]: optIdx }, currentIndex, elapsedSeconds, submitted, savedToLB }
   const [aiExplanations, setAiExplanations] = useState({}); // { [qId]: string }
   const [loadingAIExplain, setLoadingAIExplain] = useState(null); // qId
@@ -2763,50 +2808,92 @@ return (
                   })}
 
                   {/* Bảng chọn nhanh câu hỏi */}
-                  {/* Thanh ma trận câu hỏi ghim (dời được Trái / Phải / Dưới) */}
+                 {/* Thanh ma trận câu hỏi kéo thả tự do + tự dàn ngang + chỉnh cỡ chữ */}
                   {(() => {
-                    const posClass =
-                      matrixPosition === 'left'
-                        ? 'fixed left-3 top-1/2 -translate-y-1/2 z-40 w-44 max-h-[68vh] overflow-y-auto'
-                        : matrixPosition === 'right'
-                        ? 'fixed right-3 top-1/2 -translate-y-1/2 z-40 w-44 max-h-[68vh] overflow-y-auto'
-                        : 'fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-36 overflow-y-auto';
+                    const isHorizontal = matrixPosition === 'bottom';
+                    const hasCustomPos = matrixCoords.x !== null && matrixCoords.y !== null;
+                    const boxSize = Math.max(26, matrixFontSize * 2.4);
+
+                    const customStyle = hasCustomPos
+                      ? {
+                          left: isHorizontal ? '50%' : `${matrixCoords.x}px`,
+                          top: isHorizontal ? 'auto' : `${matrixCoords.y}px`,
+                          bottom: isHorizontal ? '12px' : 'auto',
+                          transform: isHorizontal ? 'translateX(-50%)' : 'none',
+                        }
+                      : undefined;
+
+                    const posClass = hasCustomPos
+                      ? isHorizontal
+                        ? 'fixed z-40 w-[94vw] max-w-3xl max-h-40 overflow-y-auto'
+                        : 'fixed z-40 w-48 max-h-[68vh] overflow-y-auto'
+                      : matrixPosition === 'left'
+                      ? 'fixed left-3 top-1/2 -translate-y-1/2 z-40 w-48 max-h-[68vh] overflow-y-auto'
+                      : matrixPosition === 'right'
+                      ? 'fixed right-3 top-1/2 -translate-y-1/2 z-40 w-48 max-h-[68vh] overflow-y-auto'
+                      : 'fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl max-h-40 overflow-y-auto';
 
                     return (
                       <aside
-                        className={`${posClass} p-3 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur border border-slate-200 dark:border-slate-700 shadow-2xl space-y-2`}
+                        style={customStyle}
+                        className={`${posClass} p-3 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur border ${
+                          isDraggingMatrix
+                            ? 'border-indigo-500 ring-2 ring-indigo-500/30'
+                            : 'border-slate-200 dark:border-slate-700'
+                        } shadow-2xl space-y-2 select-none`}
                       >
-                        <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1.5">
+                        {/* Thanh tiêu đề dùng để nắm kéo di chuyển */}
+                        <div
+                          onPointerDown={handleMatrixPointerDown}
+                          className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1.5 cursor-move touch-none"
+                          title="Giữ và kéo để di chuyển thanh ma trận (kéo xuống dưới để xếp hàng ngang)"
+                        >
                           <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                            Ma trận câu
+                            ⋮⋮ Ma trận
                           </span>
-                          <div className="flex items-center gap-1">
-                            {[
-                              { id: 'left', label: 'Trái' },
-                              { id: 'bottom', label: 'Dưới' },
-                              { id: 'right', label: 'Phải' },
-                            ].map((p) => (
-                              <button
-                                key={p.id}
-                                type="button"
-                                onClick={() => setMatrixPosition(p.id)}
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
-                                  matrixPosition === p.id
-                                    ? 'bg-indigo-600 text-white'
-                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                                }`}
-                                title={`Ghim thanh ma trận ở ${p.label}`}
-                              >
-                                {p.label}
-                              </button>
-                            ))}
+
+                          {/* Nút tăng / giảm cỡ chữ */}
+                          <div
+                            className="flex items-center gap-1"
+                            onPointerDown={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setMatrixFontSize((s) => Math.max(9, s - 1))}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                              title="Giảm cỡ chữ"
+                            >
+                              A-
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMatrixFontSize((s) => Math.min(20, s + 1))}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                              title="Tăng cỡ chữ"
+                            >
+                              A+
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMatrixCoords({ x: null, y: null });
+                                setMatrixPosition(isHorizontal ? 'right' : 'bottom');
+                              }}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                              title="Đổi nhanh Dọc / Ngang"
+                            >
+                              {isHorizontal ? 'Dọc' : 'Ngang'}
+                            </button>
                           </div>
                         </div>
 
+                        {/* Danh sách ô số câu hỏi */}
                         <div
-                          className={`grid gap-1.5 ${
-                            matrixPosition === 'bottom' ? 'grid-cols-8 sm:grid-cols-12' : 'grid-cols-4'
-                          }`}
+                          className={
+                            isHorizontal
+                              ? 'flex flex-wrap gap-1.5 justify-center'
+                              : 'grid grid-cols-4 gap-1.5'
+                          }
                         >
                           {activeQuiz.questions.map((q, qi) => {
                             const ans = activeQuiz.answers[qi];
@@ -2825,6 +2912,11 @@ return (
                               <button
                                 key={q.id + '-' + qi}
                                 type="button"
+                                style={{
+                                  fontSize: `${matrixFontSize}px`,
+                                  minWidth: isHorizontal ? `${boxSize}px` : '100%',
+                                  height: `${boxSize}px`,
+                                }}
                                 onClick={() => {
                                   setActiveQuiz((prev) => ({ ...prev, currentIndex: qi }));
                                   if (quizViewMode === 'scroll') {
@@ -2833,7 +2925,7 @@ return (
                                       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                                   }
                                 }}
-                                className={`h-8 rounded-lg text-xs font-bold border transition ${btnCls} ${
+                                className={`rounded-lg font-bold border transition flex items-center justify-center ${btnCls} ${
                                   isCurr
                                     ? 'ring-2 ring-offset-1 ring-indigo-500 dark:ring-offset-slate-900'
                                     : ''
