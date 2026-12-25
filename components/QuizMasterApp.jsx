@@ -746,6 +746,14 @@ levelClassified: false,
 // 5. COMPONENT CHÍNH
 // ==========================================
 const LETTERS = ['A', 'B', 'C', 'D'];
+function normalizeQuestionKey(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/^(?:câu|question)\s*\d+[:.)]\s*/i, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 export default function App() {
     // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
@@ -896,7 +904,8 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   const [importSubject, setImportSubject] = useState('Toán học');
   const [draftQuestions, setDraftQuestions] = useState([]);
   const [isClassifyingLevels, setIsClassifyingLevels] = useState(false);
-
+  const [duplicateModal, setDuplicateModal] = useState(null);
+// { matches: [{ draftIdx, existingExamTitle, existingSubject }], pendingQuestions }
   const handleClassifyDraftLevels = async () => {
     if (draftQuestions.length === 0 || isClassifyingLevels) return;
     setIsClassifyingLevels(true);
@@ -1848,15 +1857,42 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     }
   };
 
-  const saveDraftExam = async () => {
-    if (draftQuestions.length === 0) return;
+ const saveDraftExam = async (customQuestions = null, forceSave = false) => {
+    const existingMap = new Map();
+exams.forEach((ex) => {
+  (ex.questions || []).forEach((q) => {
+    const key = normalizeQuestionKey(q.question);
+    if (key && !existingMap.has(key)) {
+      existingMap.set(key, { title: ex.title, subject: ex.subject });
+    }
+  });
+});
+
+const matches = [];
+draftQuestions.forEach((q, draftIdx) => {
+  const hit = existingMap.get(normalizeQuestionKey(q.question));
+  if (hit) {
+    matches.push({
+      draftIdx,
+      existingExamTitle: hit.title,
+      existingSubject: hit.subject,
+    });
+  }
+});
+
+if (matches.length > 0 && !forceSave) {
+  setDuplicateModal({ matches, pendingQuestions: listToSave });
+  return;
+}
+const listToSave = Array.isArray(customQuestions) ? customQuestions : draftQuestions;
+if (listToSave.length === 0) return;
     const newId = `exam-${Date.now()}`;
     const newExam = {
       id: newId,
       title: importTitle.trim() || `Đề mới (${new Date().toLocaleDateString('vi-VN')})`,
       subject: importSubject.trim() || 'Tổng hợp',
       createdAt: Date.now(),
-      questions: draftQuestions,
+      questions: listToSave,
     };
     setExams((prev) => [newExam, ...prev]);
 
