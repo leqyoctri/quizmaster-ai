@@ -128,8 +128,14 @@ async function callGeminiWithBackoff(payload, retries = 3) {
 }
 
 // Tạo câu hỏi trắc nghiệm có cấu trúc JSON bằng Gemini
-async function generateQuestionsWithGemini({ topic, subject, count, difficultyNote }) {
-  const prompt = `Hãy tạo đúng ${count} câu hỏi trắc nghiệm bằng tiếng Việt về chủ đề: "${topic}" thuộc môn học: "${subject}".
+async function generateQuestionsWithGemini({ topic, subject, count, difficultyNote, fillIfShort = false }) {
+  const safeCount = Math.max(1, Math.min(100, Number(count) || 10));
+  const fillRule = fillIfShort
+    ? `Mục tiêu tối đa ${safeCount} câu. Nếu chủ đề hẹp hoặc ngắn, hãy tự bổ sung thêm câu hỏi trắc nghiệm sát chủ đề để đạt đủ ${safeCount} câu.`
+    : `Tạo tối đa ${safeCount} câu hỏi có cơ sở rõ ràng. Không kéo dài lan man nếu chủ đề quá hẹp.`;
+
+  const prompt = `Hãy tạo ${safeCount} câu hỏi trắc nghiệm bằng tiếng Việt về chủ đề: "${topic}" thuộc môn học: "${subject}".
+${fillRule}
 Yêu cầu phân bố mức độ: ${difficultyNote || '40% Nhận biết (nb), 40% Thông hiểu (th), 20% Vận dụng (vd)'}.
 Mỗi câu hỏi có đúng 4 đáp án A, B, C, D (không ghi tiền tố A., B., C., D. trong nội dung đáp án).
 correctIndex là số nguyên từ 0 đến 3.
@@ -162,16 +168,18 @@ explanation giải thích ngắn gọn, dễ hiểu tại sao đáp án đó đ�
   if (!text) throw new Error('Không nhận được dữ liệu từ Gemini API');
   const parsed = JSON.parse(text);
   if (!Array.isArray(parsed)) throw new Error('Định dạng câu hỏi không hợp lệ');
-  return parsed.map((q, idx) => ({
+
+  return parsed.slice(0, safeCount).map((q, idx) => ({
     id: `ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
     question: String(q.question || '').trim(),
     options: Array.isArray(q.options) && q.options.length === 4 ? q.options.map(String) : ['Đáp án A', 'Đáp án B', 'Đáp án C', 'Đáp án D'],
     correctIndex: typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex <= 3 ? q.correctIndex : 0,
     level: ['nb', 'th', 'vd'].includes(q.level) ? q.level : 'nb',
     explanation: String(q.explanation || 'Chưa có giải thích chi tiết.'),
+    hasDetectedAnswer: true,
+    detectedBy: fillIfShort ? 'ai-fill' : 'ai',
   }));
 }
-
 // Giải thích câu hỏi bằng Gemini API
 async function explainQuestionWithGemini(q) {
   const letters = ['A', 'B', 'C', 'D'];
@@ -235,6 +243,72 @@ ${JSON.stringify(payloadQuestions)}`;
   if (!text) throw new Error('Không nhận được phản hồi từ Gemini AI');
   return JSON.parse(text);
 }
+// Tải thư viện ngoài động (mammoth cho .docx, pdf.js cho .pdf)
+function loadExternalScript(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) {
+      resolve();
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.appendChild(script);
+  });
+}
+
+// Trích xuất HTML/văn bản từ tệp Word (.docx), PDF (.pdf) hoặc TXT (.txt)
+async function extractContentFromFile(file) {
+  const name = file.name.toLowerCase();
+
+  if (name.endsWith('.docx')) {
+    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js');
+    const arrayBuffer = await file.arrayBuffer();
+    const result = await window.mammoth.convertToHtml(
+      { arrayBuffer },
+      {
+        styleMap: [
+          "u => mark",
+          "highlight => mark",
+        ],
+      }
+    );
+    return { type: 'html', content: result.value || '' };
+  }
+
+  if (name.endsWith('.pdf')) {
+    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    let fullText = '';
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const tc = await page.getTextContent();
+      const pageLines = [];
+      let lastY = null;
+      let line = '';
+      for (const item of tc.items) {
+        const y = Math.round(item.transform?.[5] || 0);
+        if (lastY !== null && Math.abs(y - lastY) > 4) {
+          pageLines.push(line.trim());
+          line = '';
+        }
+        line += (line ? ' ' : '') + item.str;
+        lastY = y;
+      }
+      if (line.trim()) pageLines.push(line.trim());
+      fullText += pageLines.join('\n') + '\n';
+    }
+    return { type: 'text', content: fullText };
+  }
+
+  const text = await file.text();
+  return { type: 'text', content: text };
+}
 async function extractPptxSlidesText(file) {
   await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
   const buffer = await file.arrayBuffer();
@@ -270,8 +344,11 @@ async function generateQuestionsFromLecture({
   structureHint,
   file,
   extraText,
+  fillWithAI = false,
 }) {
+  const targetCount = Math.max(1, Math.min(100, Number(count) || 10));
   const parts = [];
+
   const scopeNote =
     scope === 'strict'
       ? 'Chỉ bám sát kiến thức có trong bài giảng, không suy diễn ngoài tài liệu.'
@@ -284,8 +361,13 @@ async function generateQuestionsFromLecture({
         ? 'Ưu tiên gán unitType="lesson" và unitLabel dạng "Bài X: ...".'
         : 'Tự nhận diện cấu trúc tài liệu: dùng unitType="chapter" nếu theo Chương, "lesson" nếu theo Bài, hoặc "" nếu không rõ.';
 
+  const fillNote = fillWithAI
+    ? `Mục tiêu tối đa ${targetCount} câu. Nếu tài liệu ngắn hoặc thiếu ý, HÃY tự bổ sung thêm câu hỏi trắc nghiệm sát chủ đề môn học để đạt đủ ${targetCount} câu.`
+    : `CHỈ trích xuất câu hỏi có cơ sở trực tiếp trong tài liệu, TỐI ĐA ${targetCount} câu. TUYỆT ĐỐI KHÔNG bịa thêm câu hỏi ngoài tài liệu nếu tài liệu ngắn — nếu chỉ đủ X câu (X < ${targetCount}) thì chỉ trả về X câu.`;
+
   parts.push({
-    text: `Trích xuất kiến thức từ bài giảng "${title || 'Bài giảng'}" (môn: ${subject || 'Tổng hợp'}) và tạo đúng ${count} câu hỏi trắc nghiệm tiếng Việt.
+    text: `Trích xuất kiến thức từ bài giảng "${title || 'Bài giảng'}" (môn: ${subject || 'Tổng hợp'}).
+${fillNote}
 ${scopeNote}
 ${structureNote}
 Mỗi câu có đúng 4 đáp án A, B, C, D (không ghi tiền tố A./B./C./D. trong options).
@@ -353,7 +435,9 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
   const parsed = JSON.parse(text);
   if (!Array.isArray(parsed)) throw new Error('Định dạng dữ liệu không hợp lệ.');
 
-  return parsed.map((q, idx) => {
+  const capped = parsed.slice(0, targetCount);
+
+  return capped.map((q, idx) => {
     const unitLabel = String(q.unitLabel || '').trim() || null;
     const unitType =
       q.unitType === 'chapter' || q.unitType === 'lesson'
@@ -380,11 +464,10 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
       unitLabel,
       chapter: unitLabel,
       hasDetectedAnswer: true,
-      detectedBy: 'ai',
+      detectedBy: fillWithAI ? 'ai-fill' : 'ai',
     };
   });
-}
-// Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
+}// Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
 async function parseAndAnalyzeQuizWithGemini(rawText) {
   const prompt = `Bạn là chuyên gia số hóa đề thi trắc nghiệm. Hãy đọc toàn bộ văn bản đề thi dưới đây và trích xuất thành danh sách câu hỏi chuẩn JSON.
 
@@ -440,74 +523,7 @@ levelClassified: false,
   }));
 } 
 
-// Tải thư viện ngoài động (mammoth cho .docx, pdf.js cho .pdf)
-function loadExternalScript(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      resolve();
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = resolve;
-    script.onerror = reject;
-    document.head.appendChild(script);
-  });
-}
 
-// Trích xuất HTML/văn bản từ tệp Word (.docx), PDF (.pdf) hoặc TXT (.txt)
-async function extractContentFromFile(file) {
-  const name = file.name.toLowerCase();
-
-  if (name.endsWith('.docx')) {
-    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js');
-    const arrayBuffer = await file.arrayBuffer();
-    // Giữ lại in đậm, in nghiêng, tô sáng khi chuyển đổi DOCX -> HTML
-    const result = await window.mammoth.convertToHtml(
-      { arrayBuffer },
-      {
-        styleMap: [
-          "u => mark",
-          "highlight => mark",
-        ],
-      }
-    );
-    return { type: 'html', content: result.value || '' };
-  }
-
-  if (name.endsWith('.pdf')) {
-    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    const arrayBuffer = await file.arrayBuffer();
-    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-    let fullText = '';
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i);
-      const tc = await page.getTextContent();
-      const pageLines = [];
-      let lastY = null;
-      let line = '';
-      for (const item of tc.items) {
-        const y = Math.round(item.transform?.[5] || 0);
-        if (lastY !== null && Math.abs(y - lastY) > 4) {
-          pageLines.push(line.trim());
-          line = '';
-        }
-        line += (line ? ' ' : '') + item.str;
-        lastY = y;
-      }
-      if (line.trim()) pageLines.push(line.trim());
-      fullText += pageLines.join('\n') + '\n';
-    }
-    return { type: 'text', content: fullText };
-  }
-
-  // Mặc định: TXT / MD
-  const text = await file.text();
-  return { type: 'text', content: text };
-}
 
 // Kiểm tra một chuỗi hoặc phần tử HTML có định dạng in đậm / in nghiêng / tô sáng / dấu *
 function detectFormattedMarker(htmlLine, plainLine) {
@@ -956,9 +972,21 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   // Cấu hình tài khoản Chủ mặc định (bạn có thể đổi tên / mật khẩu tại đây)
-  const OWNER_USERNAME = 'admin';
-  const OWNER_PASSWORD = 'mk@16032k7'; // Đổi thành mật khẩu của bạn
-
+  const OWNER_ACCOUNTS = useMemo(
+  () => [
+    {
+      username: 'quoc86023',
+      password: process.env.NEXT_PUBLIC_OWNER_PASSWORD || 'mk@16032k7',
+      displayName: 'Chủ đề chính',
+    },
+    {
+      username: 'accphu2',
+      password: process.env.NEXT_PUBLIC_OWNER2_PASSWORD || 'mk@16042k7',
+      displayName: 'Chủ đề phụ',
+    },
+  ],
+  []
+);
   // Toast thông báo (thay thế alert)
   const [toast, setToast] = useState(null);
   const showToast = useCallback((message, type = 'info') => {
@@ -1088,6 +1116,8 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
 const [lectureSubject, setLectureSubject] = useState('Tổng hợp');
 const [lectureCount, setLectureCount] = useState(10);
 const [lectureScope, setLectureScope] = useState('strict'); // 'strict' | 'expand'
+const [lectureFillWithAI, setLectureFillWithAI] = useState(false); // false: chỉ lấy tối đa số câu trích được | true: AI bổ sung nếu thiếu
+const [aiFillIfShort, setAiFillIfShort] = useState(false); // dùng cho chế độ tạo AI theo chủ đề
 const [lectureStructureHint, setLectureStructureHint] = useState('auto'); // 'auto' | 'chapter' | 'lesson'
 const [lectureFile, setLectureFile] = useState(null);
 const [lectureNotes, setLectureNotes] = useState('');
@@ -1395,17 +1425,20 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
 
     setIsLoggingIn(true);
     try {
-      // 1. Tài khoản Chủ
-      if (uname === OWNER_USERNAME && pwd === OWNER_PASSWORD) {
-        if (isFirebaseConfigured && auth && !auth.currentUser) {
-          await signInAnonymously(auth);
-        }
-        setUserRole('owner');
-        setCurrentUsername(OWNER_USERNAME);
-        setActiveTab('kho-de');
-        showToast('Đăng nhập Tài khoản Chủ thành công!', 'success');
-        return;
-      }
+     // 1. Tài khoản Chủ (hỗ trợ nhiều tài khoản)
+const matchedOwner = OWNER_ACCOUNTS.find(
+  (acc) => acc.username.trim().toLowerCase() === uname && acc.password === pwd
+);
+if (matchedOwner) {
+  if (isFirebaseConfigured && auth && !auth.currentUser) {
+    await signInAnonymously(auth);
+  }
+  setUserRole('owner');
+  setCurrentUsername(matchedOwner.username);
+  setActiveTab('kho-de');
+  showToast(`Đăng nhập ${matchedOwner.displayName} thành công!`, 'success');
+  return;
+}
 
       // 2. Đăng nhập bằng Email/Password Firebase cho Chủ
       if (uname.includes('@') && isFirebaseConfigured && auth) {
@@ -1512,27 +1545,39 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
     setActiveQuiz(null);
   };
 
+ const examsRef = useRef(exams);
+  useEffect(() => {
+    examsRef.current = exams;
+  }, [exams]);
+
+  const openedSharedRef = useRef(false);
+
   // Tự động đọc tham số ?exam=... hoặc #exam=... khi người nhận mở link chia sẻ
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const queryExamId = params.get('exam');
     const hashMatch = window.location.hash.match(/exam=([^&]+)/);
-    const sharedId = queryExamId || (hashMatch ? decodeURIComponent(hashMatch[1]) : null);
-    if (!sharedId) return;
+    const sharedId = params.get('exam') || (hashMatch ? decodeURIComponent(hashMatch[1]) : null);
+    if (!sharedId || openedSharedRef.current) return;
 
-    // 1. Nếu có sẵn trong danh sách cục bộ thì mở xem trước ngay
-    const localFound = exams.find((e) => e.id === sharedId);
+    const localFound = examsRef.current.find((e) => e.id === sharedId);
     if (localFound) {
-      setConfigModal({ title: localFound.title, questions: localFound.questions });
-      showToast(`Đã mở đề chia sẻ: "${localFound.title}"`, 'success');
+      openedSharedRef.current = true;
+      queueMicrotask(() => {
+        setConfigModal({ title: localFound.title, questions: localFound.questions });
+        showToast(`Đã mở đề chia sẻ: "${localFound.title}"`, 'success');
+      });
       return;
     }
 
-    // 2. Nếu không có cục bộ, tải từ Firebase Firestore (cần đã xác thực user)
     if (!isFirebaseConfigured || !db || !user) return;
+    let cancelled = false;
+
     const fetchSharedExam = async () => {
       try {
-        const snap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'shared_exams', sharedId));
+        const snap = await getDoc(
+          doc(db, 'artifacts', appId, 'public', 'data', 'shared_exams', sharedId)
+        );
+        if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data();
           const loadedExam = {
@@ -1542,30 +1587,43 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
             createdAt: Date.now(),
             questions: Array.isArray(data.questions) ? data.questions : [],
           };
-          setExams((prev) => (prev.some((e) => e.id === loadedExam.id) ? prev : [loadedExam, ...prev]));
+          openedSharedRef.current = true;
+          setExams((prev) =>
+            prev.some((e) => e.id === loadedExam.id) ? prev : [loadedExam, ...prev]
+          );
           setConfigModal({ title: loadedExam.title, questions: loadedExam.questions });
           showToast(`Đã tải đề chia sẻ "${loadedExam.title}" từ đám mây!`, 'success');
         } else {
           showToast('Không tìm thấy đề chia sẻ từ liên kết này.', 'error');
         }
-      } catch (err) {
-        showToast('Không thể tải đề chia sẻ lúc này.', 'error');
+      } catch {
+        if (!cancelled) {
+          showToast('Không thể tải đề chia sẻ lúc này.', 'error');
+        }
       }
     };
-    fetchSharedExam();
-  }, [user]);
 
-  // Đồng hồ đếm thời gian làm bài
+    fetchSharedExam();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, showToast]);
+
+// Đồng hồ đếm thời gian làm bài
+  const hasActiveQuiz = Boolean(activeQuiz);
+  const isQuizSubmitted = Boolean(activeQuiz?.submitted);
+
   useEffect(() => {
-    if (!activeQuiz || activeQuiz.submitted) return;
+    if (!hasActiveQuiz || isQuizSubmitted) return;
     const timer = setInterval(() => {
       setActiveQuiz((prev) =>
-        prev && !prev.submitted ? { ...prev, elapsedSeconds: prev.elapsedSeconds + 1 } : prev
+        prev && !prev.submitted
+          ? { ...prev, elapsedSeconds: prev.elapsedSeconds + 1 }
+          : prev
       );
     }, 1000);
     return () => clearInterval(timer);
-  }, [activeQuiz?.submitted, activeQuiz !== null]);
-
+  }, [hasActiveQuiz, isQuizSubmitted]);
   // ==========================================
   // DANH SÁCH MÔN HỌC & LỌC ĐỀ THI
   // ==========================================
@@ -1828,7 +1886,12 @@ setConfigModal({ title: exam.title, questions: exam.questions });
       try {
         await updateDoc(
           doc(db, 'artifacts', appId, 'public', 'data', 'public_exams', editExamModal.id),
-          { title: newTitle, subject: newSubject, updatedAt: Date.now() }
+          {
+            title: newTitle,
+            subject: newSubject,
+            updatedBy: currentUsername,
+            updatedAt: Date.now(),
+          }
         );
         showToast('Đã cập nhật đề thi & đồng bộ tới tất cả tài khoản Khách!', 'success');
       } catch (e) {
@@ -1836,13 +1899,18 @@ setConfigModal({ title: exam.title, questions: exam.questions });
         if (target) {
           await setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'public_exams', editExamModal.id),
-            { ...target, title: newTitle, subject: newSubject, updatedAt: Date.now() }
+            {
+              ...target,
+              title: newTitle,
+              subject: newSubject,
+              ownerUsername: target.ownerUsername || currentUsername,
+              updatedBy: currentUsername,
+              updatedAt: Date.now(),
+            }
           ).catch(() => {});
         }
         showToast('Đã cập nhật thông tin đề thi!', 'success');
       }
-    } else {
-      showToast('Đã cập nhật thông tin đề thi!', 'success');
     }
     setEditExamModal(null);
   };
@@ -2059,23 +2127,36 @@ const retryWrongQuestions = () => {
   // NHẬP ĐỀ & TẠO CÂU HỎI BẰNG AI
   // ==========================================
   const handleGenerateAI = async () => {
-    if (!aiForm.topic.trim()) {
-      showToast('Vui lòng nhập chủ đề cần tạo câu hỏi!', 'error');
-      return;
-    }
-    setIsGeneratingAI(true);
-    try {
-      const generated = await generateQuestionsWithGemini(aiForm);
-      setImportTitle(aiForm.title || `Đề AI: ${aiForm.topic}`);
-      setImportSubject(aiForm.subject || 'Tổng hợp');
-      setDraftQuestions(generated);
+  if (!aiForm.topic.trim()) {
+    showToast('Vui lòng nhập chủ đề cần tạo câu hỏi!', 'error');
+    return;
+  }
+  const safeCount = Math.max(1, Math.min(100, Number(aiForm.count) || 10));
+  setIsGeneratingAI(true);
+  try {
+    const generated = await generateQuestionsWithGemini({
+      ...aiForm,
+      count: safeCount,
+      fillIfShort: aiFillIfShort,
+    });
+    setImportTitle(aiForm.title || `Đề AI: ${aiForm.topic}`);
+    setImportSubject(aiForm.subject || 'Tổng hợp');
+    setDraftQuestions(generated);
+
+    if (!aiFillIfShort && generated.length < safeCount) {
+      showToast(
+        `Chủ đề ngắn nên chỉ tạo được ${generated.length}/${safeCount} câu (chế độ không bổ sung).`,
+        'info'
+      );
+    } else {
       showToast(`Đã tạo thành công ${generated.length} câu hỏi bằng Gemini AI!`, 'success');
-    } catch (err) {
-      showToast('Không thể gọi Gemini API lúc này. Hãy thử lại hoặc kiểm tra kết nối.', 'error');
-    } finally {
-      setIsGeneratingAI(false);
     }
-  };
+  } catch (err) {
+    showToast('Không thể gọi Gemini API lúc này. Hãy thử lại hoặc kiểm tra kết nối.', 'error');
+  } finally {
+    setIsGeneratingAI(false);
+  }
+};
 
 const saveDraftExam = async (customQuestions = null, forceSave = false) => {
   const listToSave = Array.isArray(customQuestions) ? customQuestions : draftQuestions;
@@ -2124,10 +2205,12 @@ const saveDraftExam = async (customQuestions = null, forceSave = false) => {
     if (userRole === 'owner' && isFirebaseConfigured && db && user) {
       try {
         await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'public_exams', newId), {
-          ...newExam,
-          ownerUid: user.uid,
-          updatedAt: serverTimestamp(),
-        });
+  ...newExam,
+  ownerUid: user.uid,
+  ownerUsername: currentUsername,
+  updatedBy: currentUsername,
+  updatedAt: serverTimestamp(),
+});
         showToast(`Đã lưu & đồng bộ đề "${newExam.title}" cho tất cả người dùng!`, 'success');
       } catch (e) {
         showToast(`Đã lưu đề "${newExam.title}" vào Kho Đề cục bộ.`, 'info');
@@ -2152,35 +2235,47 @@ const handleGenerateFromLecture = async () => {
   if (lectureFile && lectureFile.size > 15 * 1024 * 1024) {
     showToast('File khá lớn (>15MB), nên chia nhỏ theo từng chương/lô trang để tránh lỗi.', 'info');
   }
+
+  const requestedCount = Math.max(1, Math.min(100, Number(lectureCount) || 10));
   setIsGeneratingLecture(true);
   try {
     const generated = await generateQuestionsFromLecture({
       title: lectureTitle,
       subject: lectureSubject,
-      count: lectureCount,
+      count: requestedCount,
       scope: lectureScope,
       structureHint: lectureStructureHint,
       file: lectureFile,
       extraText: lectureNotes,
+      fillWithAI: lectureFillWithAI,
     });
+
     if (generated.length === 0) {
       showToast('Chưa trích xuất được câu hỏi từ bài giảng.', 'info');
       return;
     }
+
     setImportTitle(
       lectureTitle.trim() ||
         (lectureFile ? lectureFile.name.replace(/\.[^.]+$/, '') : 'Đề ôn tập bài giảng')
     );
     setImportSubject(lectureSubject.trim() || 'Tổng hợp');
     setDraftQuestions(generated);
-    showToast(`Đã tạo ${generated.length} câu hỏi từ bài giảng!`, 'success');
+
+    if (!lectureFillWithAI && generated.length < requestedCount) {
+      showToast(
+        `Tài liệu ngắn nên chỉ trích xuất được ${generated.length}/${requestedCount} câu (chế độ không bổ sung).`,
+        'info'
+      );
+    } else {
+      showToast(`Đã tạo ${generated.length} câu hỏi từ bài giảng!`, 'success');
+    }
   } catch (err) {
     showToast(err?.message || 'Không thể trích xuất bài giảng lúc này.', 'error');
   } finally {
     setIsGeneratingLecture(false);
   }
-};
-  // Thống kê nhanh
+};  // Thống kê nhanh
   const stats = useMemo(() => {
     const attempts = history.length;
     const avgScore = attempts > 0 ? (history.reduce((s, h) => s + h.score, 0) / attempts).toFixed(2) : '0.00';
@@ -2479,7 +2574,7 @@ return (
                   </div>
                   {matchedQuestions.length === 0 ? (
                     <p className="text-sm text-slate-600 dark:text-slate-400">
-                      Không tìm thấy câu hỏi nào khớp với "{searchQuery}".
+                     Không tìm thấy câu hỏi nào khớp với &ldquo;{searchQuery}&rdquo;.
                     </p>
                   ) : (
                     <div className="grid gap-2.5">
@@ -2698,21 +2793,62 @@ onClick={() =>
                       <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                         Số lượng câu hỏi
                       </label>
-                      <div className="flex items-center gap-2">
-                        {[5, 10, 15, 20].map((n) => (
-                          <button
-                            key={n}
-                            onClick={() => setAiForm({ ...aiForm, count: n })}
-                            className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
-                              aiForm.count === n
-                                ? 'bg-indigo-600 text-white border-indigo-600'
-                                : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                            }`}
-                          >
-                            {n} câu
-                          </button>
-                        ))}
-                      </div>
+                      <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {[5, 10, 20, 40, 60, 100].map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => setAiForm({ ...aiForm, count: n })}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
+              aiForm.count === n
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+            }`}
+          >
+            {n} câu
+          </button>
+        ))}
+        <input
+          type="number"
+          min={1}
+          max={100}
+          value={aiForm.count}
+          onChange={(e) => {
+            const raw = Number(e.target.value);
+            if (Number.isNaN(raw)) return;
+            setAiForm({ ...aiForm, count: Math.max(1, Math.min(100, raw)) });
+          }}
+          className="w-20 px-2.5 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+          title="Nhập số lượng từ 1 đến 100"
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setAiFillIfShort(false)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            !aiFillIfShort
+              ? 'bg-emerald-600 text-white border-emerald-600'
+              : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          Không bổ sung (tối đa số câu tạo được)
+        </button>
+        <button
+          type="button"
+          onClick={() => setAiFillIfShort(true)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            aiFillIfShort
+              ? 'bg-amber-500 text-slate-950 border-amber-500'
+              : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          Thiếu câu → AI bổ sung cho đủ
+        </button>
+      </div>
+    </div>
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -2903,29 +3039,69 @@ onClick={() =>
       ))}
     </div>
 
-    <div className="flex flex-wrap items-center gap-2">
-      {[5, 10, 15, 20].map((n) => (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {[5, 10, 20, 40, 60, 100].map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => setLectureCount(n)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+              lectureCount === n
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+            }`}
+          >
+            {n} câu
+          </button>
+        ))}
+        <input
+          type="number"
+          min={1}
+          max={100}
+          value={lectureCount}
+          onChange={(e) => {
+            const raw = Number(e.target.value);
+            if (Number.isNaN(raw)) return;
+            setLectureCount(Math.max(1, Math.min(100, raw)));
+          }}
+          className="w-20 px-2.5 py-1.5 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+          title="Nhập số lượng từ 1 đến 100"
+        />
+        <select
+          value={lectureScope}
+          onChange={(e) => setLectureScope(e.target.value)}
+          className="ml-auto px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+        >
+          <option value="strict">Bám sát slide</option>
+          <option value="expand">Bám sát + mở rộng</option>
+        </select>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
         <button
-          key={n}
           type="button"
-          onClick={() => setLectureCount(n)}
-          className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
-            lectureCount === n
-              ? 'bg-indigo-600 text-white border-indigo-600'
+          onClick={() => setLectureFillWithAI(false)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            !lectureFillWithAI
+              ? 'bg-emerald-600 text-white border-emerald-600'
               : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
           }`}
         >
-          {n} câu
+          Không bổ sung (tối đa số câu trích được)
         </button>
-      ))}
-      <select
-        value={lectureScope}
-        onChange={(e) => setLectureScope(e.target.value)}
-        className="ml-auto px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-      >
-        <option value="strict">Bám sát slide</option>
-        <option value="expand">Bám sát + mở rộng</option>
-      </select>
+        <button
+          type="button"
+          onClick={() => setLectureFillWithAI(true)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            lectureFillWithAI
+              ? 'bg-amber-500 text-slate-950 border-amber-500'
+              : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          Thiếu câu → AI bổ sung cho đủ
+        </button>
+      </div>
     </div>
 
     <textarea
@@ -3036,6 +3212,7 @@ onClick={() =>
                                 {q.detectedBy === 'asterisk' && 'Dấu *'}
                                 {q.detectedBy === 'key' && 'Đáp án'}
                                 {q.detectedBy === 'ai' && '✨ AI nhận diện'}
+{q.detectedBy === 'ai-fill' && '✨ AI bổ sung'}
                               </span>
                             )}
                           </div>
@@ -3795,7 +3972,7 @@ onClick={() =>
                   Số lượng câu hỏi
                 </label>
                 <div className="flex flex-wrap gap-2">
-                  {[10, 20, 40, 50, 'all'].map((cnt) => (
+                  {[10, 20, 40, 60, 100, 'all'].map((cnt) => (
                     <button
                       key={cnt}
                       onClick={() => setQuizConfig({ ...quizConfig, count: cnt })}
@@ -4003,7 +4180,7 @@ onClick={() =>
                 <div>
                   <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">Xác nhận xóa đề</h3>
                   <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-                    Bạn có chắc muốn xóa đề "{deleteExamModal.title}" không?
+                   Bạn có chắc muốn xóa đề &ldquo;{deleteExamModal.title}&rdquo; không?
                   </p>
                 </div>
               </div>
