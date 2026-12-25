@@ -235,6 +235,155 @@ ${JSON.stringify(payloadQuestions)}`;
   if (!text) throw new Error('Không nhận được phản hồi từ Gemini AI');
   return JSON.parse(text);
 }
+async function extractPptxSlidesText(file) {
+  await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+  const buffer = await file.arrayBuffer();
+  const zip = await window.JSZip.loadAsync(buffer);
+  const slideFiles = Object.keys(zip.files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+    .sort((a, b) => {
+      const na = Number((a.match(/slide(\d+)/i) || [])[1] || 0);
+      const nb = Number((b.match(/slide(\d+)/i) || [])[1] || 0);
+      return na - nb;
+    });
+
+  const parser = new DOMParser();
+  const parts = [];
+  for (let i = 0; i < slideFiles.length; i++) {
+    const xml = await zip.files[slideFiles[i]].async('string');
+    const doc = parser.parseFromString(xml, 'application/xml');
+    const texts = Array.from(doc.getElementsByTagNameNS('*', 't'))
+      .map((el) => (el.textContent || '').trim())
+      .filter(Boolean);
+    if (texts.length > 0) {
+      parts.push(`--- Slide ${i + 1} ---\n${texts.join(' ')}`);
+    }
+  }
+  return parts.join('\n\n');
+}
+
+async function generateQuestionsFromLecture({
+  title,
+  subject,
+  count,
+  scope,
+  structureHint,
+  file,
+  extraText,
+}) {
+  const parts = [];
+  const scopeNote =
+    scope === 'strict'
+      ? 'Chỉ bám sát kiến thức có trong bài giảng, không suy diễn ngoài tài liệu.'
+      : 'Bám sát bài giảng và mở rộng thêm câu hỏi liên hệ/tình huống sát chủ đề.';
+
+  const structureNote =
+    structureHint === 'chapter'
+      ? 'Ưu tiên gán unitType="chapter" và unitLabel dạng "Chương X: ...".'
+      : structureHint === 'lesson'
+        ? 'Ưu tiên gán unitType="lesson" và unitLabel dạng "Bài X: ...".'
+        : 'Tự nhận diện cấu trúc tài liệu: dùng unitType="chapter" nếu theo Chương, "lesson" nếu theo Bài, hoặc "" nếu không rõ.';
+
+  parts.push({
+    text: `Trích xuất kiến thức từ bài giảng "${title || 'Bài giảng'}" (môn: ${subject || 'Tổng hợp'}) và tạo đúng ${count} câu hỏi trắc nghiệm tiếng Việt.
+${scopeNote}
+${structureNote}
+Mỗi câu có đúng 4 đáp án A, B, C, D (không ghi tiền tố A./B./C./D. trong options).
+correctIndex là số nguyên 0..3.
+explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
+  });
+
+  if (extraText && extraText.trim()) {
+    parts.push({ text: `Nội dung bổ sung:\n${extraText.trim().slice(0, 35000)}` });
+  }
+
+  if (file) {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.pptx')) {
+      const slideText = await extractPptxSlidesText(file);
+      if (!slideText.trim()) {
+        throw new Error('Không đọc được chữ trong .pptx. Hãy xuất sang PDF hoặc ảnh slide.');
+      }
+      parts.push({ text: `Nội dung trích xuất từ PowerPoint:\n${slideText.slice(0, 35000)}` });
+    } else if (lower.endsWith('.pdf') || /\.(png|jpe?g|webp)$/i.test(lower)) {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      parts.push({
+        inlineData: {
+          mimeType: file.type || (lower.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg'),
+          data: base64,
+        },
+      });
+    } else {
+      const extracted = await extractContentFromFile(file);
+      const raw = extracted.type === 'html' ? extracted.content.replace(/<[^>]+>/g, ' ') : extracted.content;
+      parts.push({ text: `Nội dung tài liệu:\n${String(raw || '').slice(0, 35000)}` });
+    }
+  }
+
+  const payload = {
+    contents: [{ parts }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            question: { type: 'STRING' },
+            options: { type: 'ARRAY', items: { type: 'STRING' } },
+            correctIndex: { type: 'INTEGER' },
+            explanation: { type: 'STRING' },
+            unitType: { type: 'STRING' },
+            unitLabel: { type: 'STRING' },
+          },
+          propertyOrdering: ['question', 'options', 'correctIndex', 'explanation', 'unitType', 'unitLabel'],
+        },
+      },
+    },
+  };
+
+  const result = await callGeminiWithBackoff(payload);
+  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error('Gemini không trả về câu hỏi từ bài giảng.');
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error('Định dạng dữ liệu không hợp lệ.');
+
+  return parsed.map((q, idx) => {
+    const unitLabel = String(q.unitLabel || '').trim() || null;
+    const unitType =
+      q.unitType === 'chapter' || q.unitType === 'lesson'
+        ? q.unitType
+        : structureHint === 'chapter' || structureHint === 'lesson'
+          ? structureHint
+          : null;
+
+    return {
+      id: `lec-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      question: String(q.question || '').trim(),
+      options:
+        Array.isArray(q.options) && q.options.length === 4
+          ? q.options.map(String)
+          : ['Đáp án A', 'Đáp án B', 'Đáp án C', 'Đáp án D'],
+      correctIndex:
+        typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex <= 3
+          ? q.correctIndex
+          : 0,
+      level: null,
+      levelClassified: false,
+      explanation: String(q.explanation || '').trim(),
+      unitType,
+      unitLabel,
+      chapter: unitLabel,
+      hasDetectedAnswer: true,
+      detectedBy: 'ai',
+    };
+  });
+}
 // Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
 async function parseAndAnalyzeQuizWithGemini(rawText) {
   const prompt = `Bạn là chuyên gia số hóa đề thi trắc nghiệm. Hãy đọc toàn bộ văn bản đề thi dưới đây và trích xuất thành danh sách câu hỏi chuẩn JSON.
@@ -754,6 +903,38 @@ function normalizeQuestionKey(text) {
     .replace(/\s+/g, ' ')
     .trim();
 }
+function normalizeUnitLabel(q) {
+  const raw = String(q?.unitLabel || q?.chapter || '').trim();
+  return raw;
+}
+
+function detectExamUnitMode(questions = [], hint = 'auto') {
+  if (hint === 'chapter' || hint === 'lesson') return hint;
+  let ch = 0;
+  let ls = 0;
+  questions.forEach((q) => {
+    if (q?.unitType === 'chapter') ch += 1;
+    else if (q?.unitType === 'lesson') ls += 1;
+    else {
+      const label = normalizeUnitLabel(q).toLowerCase();
+      if (/^bài\b/i.test(label)) ls += 1;
+      else if (/^(chương|phần|chuyên đề)\b/i.test(label)) ch += 1;
+    }
+  });
+  if (ls > ch) return 'lesson';
+  if (ch > 0) return 'chapter';
+  return 'mixed';
+}
+
+function buildUnitSummary(questions = []) {
+  const map = new Map();
+  questions.forEach((q) => {
+    const label = normalizeUnitLabel(q);
+    if (!label) return;
+    map.set(label, (map.get(label) || 0) + 1);
+  });
+  return Array.from(map.entries()).map(([label, count]) => ({ label, count }));
+}
 export default function App() {
     // Giao diện & điều hướng
   const [darkMode, setDarkMode] = useState(true);
@@ -903,6 +1084,17 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   const [importTitle, setImportTitle] = useState('');
   const [importSubject, setImportSubject] = useState('Toán học');
   const [draftQuestions, setDraftQuestions] = useState([]);
+  const [lectureTitle, setLectureTitle] = useState('');
+const [lectureSubject, setLectureSubject] = useState('Tổng hợp');
+const [lectureCount, setLectureCount] = useState(10);
+const [lectureScope, setLectureScope] = useState('strict'); // 'strict' | 'expand'
+const [lectureStructureHint, setLectureStructureHint] = useState('auto'); // 'auto' | 'chapter' | 'lesson'
+const [lectureFile, setLectureFile] = useState(null);
+const [lectureNotes, setLectureNotes] = useState('');
+const [isGeneratingLecture, setIsGeneratingLecture] = useState(false);
+const lectureInputRef = useRef(null);
+
+const [selectedUnits, setSelectedUnits] = useState([]); // [] = tất cả
   const [isClassifyingLevels, setIsClassifyingLevels] = useState(false);
   const [duplicateModal, setDuplicateModal] = useState(null);
 // { matches: [{ draftIdx, existingExamTitle, existingSubject }], pendingQuestions }
@@ -1055,7 +1247,8 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     }
     setIsParsingFile(true);
     try {
-      const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
+      
+const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
       if (smartQuestions.length > 0) {
         setDraftQuestions(smartQuestions);
         showToast(`✨ AI đã phân tích thông minh ${smartQuestions.length} câu hỏi!`, 'success');
@@ -1444,7 +1637,8 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
 
   const openSingleExamConfig = (exam) => {
     setQuizConfig({ mode: 'practice', order: 'original', count: 'all', useAI: true });
-    setConfigModal({ title: exam.title, questions: exam.questions });
+    setSelectedUnits([]);
+setConfigModal({ title: exam.title, questions: exam.questions });
   };
 
   const openMixExamConfig = () => {
@@ -1457,7 +1651,8 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     const title =
       chosen.length === 1 ? chosen[0].title : `Đề trộn (${chosen.length} bộ đề)`;
     setQuizConfig({ mode: 'practice', order: 'random', count: 'all', useAI: true });
-    setConfigModal({ title, questions: mergedQuestions });
+   setSelectedUnits([]);
+ setConfigModal({ title, questions: mergedQuestions });
   };
 
   const handleCopyFallback = async (text) => {
@@ -1683,7 +1878,11 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   // ==========================================
   const startQuiz = () => {
     if (!configModal) return;
-    let pool = [...configModal.questions];
+   let pool =
+  selectedUnits.length > 0
+    ? configModal.questions.filter((q) => selectedUnits.includes(normalizeUnitLabel(q)))
+    : [...configModal.questions];
+if (pool.length === 0) pool = [...configModal.questions];
 
     // Sắp xếp / trộn theo lựa chọn
     if (quizConfig.order === 'random') {
@@ -1793,7 +1992,28 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     ]);
     showToast(`Hoàn thành! Bạn đạt ${score}/10 điểm (${correct}/${total} câu đúng).`, 'success');
   };
-
+const retryWrongQuestions = () => {
+  if (!activeQuiz || !activeQuiz.submitted) return;
+  const wrongPool = activeQuiz.questions.filter(
+    (q, idx) => activeQuiz.answers[idx] !== q.correctIndex
+  );
+  if (wrongPool.length === 0) {
+    showToast('Bạn đã làm đúng 100% câu, không có câu sai để làm lại!', 'success');
+    return;
+  }
+  setActiveQuiz({
+    title: `${activeQuiz.title} (Làm lại câu sai)`,
+    mode: 'practice',
+    useAI: activeQuiz.useAI,
+    questions: wrongPool,
+    answers: {},
+    currentIndex: 0,
+    elapsedSeconds: 0,
+    submitted: false,
+    savedToLB: false,
+  });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+};
   const saveScoreToLeaderboard = async () => {
     if (!activeQuiz || !activeQuiz.submitted || activeQuiz.savedToLB) return;
     const correct = activeQuiz.questions.reduce(
@@ -1857,44 +2077,49 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
     }
   };
 
- const saveDraftExam = async (customQuestions = null, forceSave = false) => {
-    const existingMap = new Map();
-exams.forEach((ex) => {
-  (ex.questions || []).forEach((q) => {
-    const key = normalizeQuestionKey(q.question);
-    if (key && !existingMap.has(key)) {
-      existingMap.set(key, { title: ex.title, subject: ex.subject });
+const saveDraftExam = async (customQuestions = null, forceSave = false) => {
+  const listToSave = Array.isArray(customQuestions) ? customQuestions : draftQuestions;
+  if (listToSave.length === 0) return;
+
+  const existingMap = new Map();
+  exams.forEach((ex) => {
+    (ex.questions || []).forEach((q) => {
+      const key = normalizeQuestionKey(q.question);
+      if (key && !existingMap.has(key)) {
+        existingMap.set(key, { title: ex.title, subject: ex.subject });
+      }
+    });
+  });
+
+  const matches = [];
+  listToSave.forEach((q, draftIdx) => {
+    const hit = existingMap.get(normalizeQuestionKey(q.question));
+    if (hit) {
+      matches.push({
+        draftIdx,
+        existingExamTitle: hit.title,
+        existingSubject: hit.subject,
+      });
     }
   });
-});
 
-const matches = [];
-draftQuestions.forEach((q, draftIdx) => {
-  const hit = existingMap.get(normalizeQuestionKey(q.question));
-  if (hit) {
-    matches.push({
-      draftIdx,
-      existingExamTitle: hit.title,
-      existingSubject: hit.subject,
-    });
+  if (matches.length > 0 && !forceSave) {
+    setDuplicateModal({ matches, pendingQuestions: listToSave });
+    return;
   }
-});
 
-if (matches.length > 0 && !forceSave) {
-  setDuplicateModal({ matches, pendingQuestions: listToSave });
-  return;
-}
-const listToSave = Array.isArray(customQuestions) ? customQuestions : draftQuestions;
-if (listToSave.length === 0) return;
-    const newId = `exam-${Date.now()}`;
+ const newId = `exam-${Date.now()}`;
     const newExam = {
       id: newId,
       title: importTitle.trim() || `Đề mới (${new Date().toLocaleDateString('vi-VN')})`,
       subject: importSubject.trim() || 'Tổng hợp',
       createdAt: Date.now(),
+      sourceType: importMode === 'lecture' ? 'lecture' : importMode,
+      unitMode: detectExamUnitMode(listToSave, lectureStructureHint),
+      unitSummary: buildUnitSummary(listToSave),
       questions: listToSave,
     };
-    setExams((prev) => [newExam, ...prev]);
+  setExams((prev) => [newExam, ...prev]);
 
     if (userRole === 'owner' && isFirebaseConfigured && db && user) {
       try {
@@ -1915,7 +2140,46 @@ if (listToSave.length === 0) return;
     setRawText('');
     setActiveTab('kho-de');
   };
-
+const handleGenerateFromLecture = async () => {
+  if (!lectureFile && !lectureNotes.trim()) {
+    showToast('Hãy chọn file slide (.pptx/.pdf/ảnh) hoặc dán nội dung bài giảng!', 'error');
+    return;
+  }
+  if (lectureFile && lectureFile.name.toLowerCase().endsWith('.ppt')) {
+    showToast('File .ppt cũ chưa hỗ trợ trực tiếp. Hãy xuất sang .pptx, .pdf hoặc ảnh slide.', 'error');
+    return;
+  }
+  if (lectureFile && lectureFile.size > 15 * 1024 * 1024) {
+    showToast('File khá lớn (>15MB), nên chia nhỏ theo từng chương/lô trang để tránh lỗi.', 'info');
+  }
+  setIsGeneratingLecture(true);
+  try {
+    const generated = await generateQuestionsFromLecture({
+      title: lectureTitle,
+      subject: lectureSubject,
+      count: lectureCount,
+      scope: lectureScope,
+      structureHint: lectureStructureHint,
+      file: lectureFile,
+      extraText: lectureNotes,
+    });
+    if (generated.length === 0) {
+      showToast('Chưa trích xuất được câu hỏi từ bài giảng.', 'info');
+      return;
+    }
+    setImportTitle(
+      lectureTitle.trim() ||
+        (lectureFile ? lectureFile.name.replace(/\.[^.]+$/, '') : 'Đề ôn tập bài giảng')
+    );
+    setImportSubject(lectureSubject.trim() || 'Tổng hợp');
+    setDraftQuestions(generated);
+    showToast(`Đã tạo ${generated.length} câu hỏi từ bài giảng!`, 'success');
+  } catch (err) {
+    showToast(err?.message || 'Không thể trích xuất bài giảng lúc này.', 'error');
+  } finally {
+    setIsGeneratingLecture(false);
+  }
+};
   // Thống kê nhanh
   const stats = useMemo(() => {
     const attempts = history.length;
@@ -2371,9 +2635,20 @@ onClick={() =>
                 >
                   <FileUp className="w-4 h-4" /> Nhập TXT / Dán văn bản
                 </button>
+<button
+  type="button"
+  onClick={() => setImportMode('lecture')}
+  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold transition ${
+    importMode === 'lecture'
+      ? 'bg-indigo-600 text-white shadow'
+      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+  }`}
+>
+  <BookOpen className="w-4 h-4" /> Bài giảng (PWP)
+</button>
               </div>
 
-              {importMode === 'ai' ? (
+              {importMode === 'ai' && (
                 <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
                   <div className="flex items-center gap-2">
                     <Sparkles className="w-5 h-5 text-indigo-500" />
@@ -2468,7 +2743,9 @@ onClick={() =>
                     )}
                   </button>
                 </section>
-              ) : (
+              )}
+
+              {importMode === 'text' && (
                 <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="font-bold text-lg">Nhập đề từ PDF / Word (.docx) / TXT</h2>
@@ -2559,7 +2836,124 @@ onClick={() =>
                   </button>
                 </section>
               )}
+{importMode === 'lecture' && (
+  <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="font-bold text-lg">Tạo đề ôn tập từ file bài giảng</h2>
+      <span className="text-[11px] px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-semibold">
+        .pptx • .pdf • Ảnh slide • Ghi chú
+      </span>
+    </div>
 
+    <div className="grid sm:grid-cols-2 gap-4">
+      <input
+        type="text"
+        value={lectureTitle}
+        onChange={(e) => setLectureTitle(e.target.value)}
+        placeholder="Tên đề ôn tập..."
+        className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+      />
+      <input
+        type="text"
+        value={lectureSubject}
+        onChange={(e) => setLectureSubject(e.target.value)}
+        placeholder="Môn học..."
+        className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+      />
+    </div>
+
+    <div
+      onClick={() => !isGeneratingLecture && lectureInputRef.current?.click()}
+      className="border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl p-5 text-center cursor-pointer bg-slate-50 dark:bg-slate-950/60 hover:border-indigo-400 transition"
+    >
+      <input
+        ref={lectureInputRef}
+        type="file"
+        accept=".pptx,.ppt,.pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.docx"
+        onChange={(e) => setLectureFile(e.target.files?.[0] || null)}
+        className="hidden"
+      />
+      <FileUp className="w-7 h-7 mx-auto text-indigo-500 mb-1.5" />
+      <p className="text-sm font-bold">
+        {lectureFile ? lectureFile.name : 'Nhấn để chọn file slide / PDF / ảnh bài giảng'}
+      </p>
+      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+        File .ppt cũ nên xuất sang .pptx, .pdf hoặc chụp ảnh từng slide.
+      </p>
+    </div>
+
+    <div className="flex flex-wrap items-center gap-2">
+      {[
+        { id: 'auto', label: 'Tự nhận diện' },
+        { id: 'chapter', label: 'Theo Chương' },
+        { id: 'lesson', label: 'Theo Bài' },
+      ].map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          onClick={() => setLectureStructureHint(opt.id)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+            lectureStructureHint === opt.id
+              ? 'bg-indigo-600 text-white border-indigo-600'
+              : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+
+    <div className="flex flex-wrap items-center gap-2">
+      {[5, 10, 15, 20].map((n) => (
+        <button
+          key={n}
+          type="button"
+          onClick={() => setLectureCount(n)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+            lectureCount === n
+              ? 'bg-indigo-600 text-white border-indigo-600'
+              : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          {n} câu
+        </button>
+      ))}
+      <select
+        value={lectureScope}
+        onChange={(e) => setLectureScope(e.target.value)}
+        className="ml-auto px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+      >
+        <option value="strict">Bám sát slide</option>
+        <option value="expand">Bám sát + mở rộng</option>
+      </select>
+    </div>
+
+    <textarea
+      rows={4}
+      value={lectureNotes}
+      onChange={(e) => setLectureNotes(e.target.value)}
+      placeholder="Tùy chọn: dán thêm tóm tắt bài giảng hoặc phạm vi chương/slide..."
+      className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+    />
+
+    <button
+      type="button"
+      onClick={handleGenerateFromLecture}
+      disabled={isGeneratingLecture}
+      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-semibold text-sm disabled:opacity-50 transition"
+    >
+      {isGeneratingLecture ? (
+        <>
+          <Loader2 className="w-4 h-4 animate-spin" /> Đang trích xuất bài giảng...
+        </>
+      ) : (
+        <>
+          <Sparkles className="w-4 h-4" /> Trích xuất câu hỏi ôn tập
+        </>
+      )}
+    </button>
+  </section>
+)}
               {/* Xem trước danh sách câu hỏi vừa tạo / tách */}
               {draftQuestions.length > 0 && (
                 <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 shadow-sm space-y-4">
@@ -2567,6 +2961,7 @@ onClick={() =>
                     <h3 className="font-bold text-base text-emerald-700 dark:text-emerald-400">
                       Xem trước ({draftQuestions.length} câu hỏi sẵn sàng lưu)
                     </h3>
+
                     <button
   type="button"
   onClick={handleClassifyDraftLevels}
@@ -2585,13 +2980,37 @@ onClick={() =>
 </button>
 <button
   type="button"
-  onClick={saveDraftExam}
+ onClick={() => saveDraftExam()}
   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition"
 >
   <Save className="w-4 h-4" /> Lưu vào Kho Đề
 </button>
                   </div>
-
+{(() => {
+  const unitSummary = buildUnitSummary(draftQuestions);
+  const unitMode = detectExamUnitMode(draftQuestions, lectureStructureHint);
+  if (unitSummary.length === 0) return null;
+  return (
+    <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/25 space-y-2">
+      <div className="flex items-center justify-between text-xs font-bold text-indigo-700 dark:text-indigo-300">
+        <span>
+          Phân tích theo {unitMode === 'lesson' ? 'Bài' : unitMode === 'chapter' ? 'Chương' : 'Chương / Bài'}
+        </span>
+        <span>{unitSummary.length} mục</span>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {unitSummary.map((u) => (
+          <span
+            key={u.label}
+            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white/80 dark:bg-slate-900 border border-indigo-500/20"
+          >
+            {u.label} · {u.count} câu
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+})()}
                   <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
                     {draftQuestions.map((q, idx) => {
                       const badge = getLevelBadge(q.level);
@@ -2620,6 +3039,22 @@ onClick={() =>
                               </span>
                             )}
                           </div>
+<input
+  type="text"
+  value={q.unitLabel || q.chapter || ''}
+  onChange={(e) => {
+    const val = e.target.value.trim();
+    setDraftQuestions((prev) =>
+      prev.map((item, i) =>
+        i === idx
+          ? { ...item, unitLabel: val || null, chapter: val || null }
+          : item
+      )
+    );
+  }}
+  placeholder="Gán Chương / Bài (VD: Chương 2 hoặc Bài 3)..."
+  className="mb-2 w-full sm:w-80 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+/>
                           <p className="font-medium text-slate-900 dark:text-slate-100 mb-2">{q.question}</p>
                           <div className="grid sm:grid-cols-2 gap-1.5 text-xs">
                             {q.options.map((opt, oi) => (
@@ -2761,6 +3196,13 @@ onClick={() =>
                               <Trophy className="w-4 h-4" />
                               {activeQuiz.savedToLB ? 'Đã lưu BXH' : 'Lưu BXH'}
                             </button>
+<button
+  type="button"
+  onClick={retryWrongQuestions}
+  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white text-slate-900 hover:bg-indigo-50 font-bold text-sm transition"
+>
+  <RotateCcw className="w-4 h-4" /> Làm lại câu sai
+</button>
                           </div>
                         </div>
                       </section>
@@ -3150,7 +3592,35 @@ onClick={() =>
                   </div>
                 ))}
               </div>
-
+{(() => {
+  const unitStatsMap = new Map();
+  exams.forEach((ex) => {
+    (ex.questions || []).forEach((q) => {
+      const label = normalizeUnitLabel(q);
+      if (!label) return;
+      const cur = unitStatsMap.get(label) || { label, total: 0 };
+      cur.total += 1;
+      unitStatsMap.set(label, cur);
+    });
+  });
+  const rows = Array.from(unitStatsMap.values());
+  if (rows.length === 0) return null;
+  return (
+    <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+      <h2 className="font-bold text-base">Phân bổ câu hỏi theo Chương / Bài</h2>
+      <div className="flex flex-wrap gap-2">
+        {rows.map((r) => (
+          <span
+            key={r.label}
+            className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20"
+          >
+            {r.label} · {r.total} câu
+          </span>
+        ))}
+      </div>
+    </section>
+  );
+})()}
               {/* Bảng xếp hạng người chơi (Firebase) */}
               <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3365,7 +3835,60 @@ onClick={() =>
                   ))}
                 </div>
               </div>
-
+{(() => {
+  const summary = buildUnitSummary(configModal.questions || []);
+  if (summary.length === 0) return null;
+  const mode = detectExamUnitMode(configModal.questions || [], 'auto');
+  const unitHeading =
+    mode === 'lesson'
+      ? 'Chọn bài ôn tập'
+      : mode === 'chapter'
+        ? 'Chọn chương ôn tập'
+        : 'Chọn chương / bài';
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-1.5">
+        <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+          {unitHeading}
+        </label>
+        {selectedUnits.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setSelectedUnits([])}
+            className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400"
+          >
+            Tất cả
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+        {summary.map((u) => {
+          const active = selectedUnits.includes(u.label);
+          return (
+            <button
+              key={u.label}
+              type="button"
+              onClick={() =>
+                setSelectedUnits((prev) =>
+                  prev.includes(u.label)
+                    ? prev.filter((x) => x !== u.label)
+                    : [...prev, u.label]
+                )
+              }
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition ${
+                active
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              {u.label} ({u.count})
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+})()}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   onClick={() => setConfigModal(null)}
@@ -3496,6 +4019,61 @@ onClick={() =>
                   className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
                 >
                   Xóa đề
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+{/* ==================== MODAL CHỐNG TRÙNG CÂU HỎI ==================== */}
+        {duplicateModal && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">
+                    Phát hiện {duplicateModal.matches.length} câu hỏi trùng với Kho Đề
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Ví dụ trùng: {duplicateModal.matches[0]?.existingExamTitle} ({duplicateModal.matches[0]?.existingSubject}).
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDuplicateModal(null)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const dupSet = new Set(duplicateModal.matches.map((m) => m.draftIdx));
+                    const filtered = duplicateModal.pendingQuestions.filter((_, i) => !dupSet.has(i));
+                    setDuplicateModal(null);
+                    if (filtered.length === 0) {
+                      showToast('Tất cả câu đều trùng, không có câu mới để lưu.', 'info');
+                      return;
+                    }
+                    saveDraftExam(filtered, true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
+                >
+                  Bỏ câu trùng & lưu
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pending = duplicateModal.pendingQuestions;
+                    setDuplicateModal(null);
+                    saveDraftExam(pending, true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                >
+                  Vẫn lưu tất cả
                 </button>
               </div>
             </div>
