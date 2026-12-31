@@ -2391,7 +2391,18 @@ setConfigModal({ title: exam.title, questions: exam.questions });
     setEditQuestionModal(null);
   };
 
-  const confirmDeleteExam = async () => {
+const handleClearHistory = () => {
+  if (userRole !== 'owner') {
+    showToast('Chỉ tài khoản Chủ mới được xóa lịch sử làm bài.', 'error');
+    return;
+  }
+  setHistory([]);
+  try {
+    localStorage.removeItem('quizmaster_history');
+  } catch (e) {}
+  showToast('Đã xóa lịch sử làm bài gần đây.', 'info');
+};  
+const confirmDeleteExam = async () => {
     if (userRole !== 'owner') {
       showToast('Chỉ tài khoản Chủ mới được xóa đề thi.', 'error');
       setDeleteExamModal(null);
@@ -4458,20 +4469,17 @@ return (
               {/* Lịch sử làm bài gần đây */}
               <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">Lịch sử làm bài gần đây</h2>
-                  {history.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setHistory([]);
-                        showToast('Đã xóa lịch sử làm bài cục bộ.', 'info');
-                      }}
-                      className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline"
-                    >
-                      Xóa lịch sử
-                    </button>
-                  )}
-                </div>
+  <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">Lịch sử làm bài gần đây</h2>
+  {userRole === 'owner' && history.length > 0 && (
+    <button
+      type="button"
+      onClick={handleClearHistory}
+      className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+    >
+      Xóa lịch sử
+    </button>
+  )}
+</div>
                 {history.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400">
                     Bạn chưa hoàn thành bài thi nào trong phiên này.
