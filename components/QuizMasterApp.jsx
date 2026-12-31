@@ -6,6 +6,7 @@ import {
   signInAnonymously,
   signInWithCustomToken,
   signInWithEmailAndPassword,
+  signOut,
   onAuthStateChanged,
 } from 'firebase/auth';
 import {
@@ -19,6 +20,8 @@ import {
   deleteDoc,
   onSnapshot,
   serverTimestamp,
+  query,
+  limit,
 } from 'firebase/firestore';
 import {
   BookOpen,
@@ -60,13 +63,13 @@ import {
   User,
   LogOut,
   Lock,
+  KeyRound,
 } from 'lucide-react';
 
 // ==========================================
 // 1. CẤU HÌNH FIREBASE (ĐỌC TỪ VERCEL .ENV)
 // ==========================================
 const appId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'quizmaster-ai-default';
-const DEFAULT_OWNER_PIN = '2026';
 let firebaseApp = null;
 let auth = null;
 let db = null;
@@ -96,16 +99,60 @@ try {
 // 2. HÀM GỌI GEMINI API (CÓ EXPONENTIAL BACKOFF)
 // ==========================================
 const GEMINI_API_KEY = process.env.NEXT_PUBLIC_GEMINI_API_KEY || '';
-const GEMINI_MODEL = 'gemini-3-flash-preview';
-async function callGeminiWithBackoff(payload, retries = 3) {
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+const GEMINI_PROXY_URL = process.env.NEXT_PUBLIC_GEMINI_PROXY_URL || '/api/gemini';
+const USE_GEMINI_PROXY =
+  process.env.NEXT_PUBLIC_USE_GEMINI_PROXY === 'true' || !GEMINI_API_KEY;
+const GEMINI_MODEL = process.env.NEXT_PUBLIC_GEMINI_MODEL || 'gemini-3-flash-preview';
+let hasWarnedClientGeminiKey = false;
+
+function safeParseGeminiJSON(result, fallbackMessage = 'Không nhận được dữ liệu JSON hợp lệ từ Gemini API.') {
+  const candidate = result?.candidates?.[0];
+  const finishReason = candidate?.finishReason;
+  const rawText = candidate?.content?.parts?.[0]?.text;
+  if (!rawText) {
+    if (finishReason === 'MAX_TOKENS') {
+      throw new Error('Phản hồi từ AI bị cắt do quá dài. Hãy giảm số lượng câu hỏi hoặc chia nhỏ tài liệu.');
+    }
+    throw new Error(fallbackMessage);
+  }
+  const cleaned = String(rawText)
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    if (finishReason === 'MAX_TOKENS') {
+      throw new Error('Phản hồi JSON từ AI bị cắt giữa chừng. Hãy thử giảm số câu mỗi lượt.');
+    }
+    throw new Error('Dữ liệu JSON từ Gemini AI không hợp lệ. Vui lòng thử lại.');
+  }
+}
+
+async function callGeminiWithBackoff(payload, retries = 3, timeoutMs = 90000) {
+  if (!USE_GEMINI_PROXY && !hasWarnedClientGeminiKey && typeof window !== 'undefined') {
+    hasWarnedClientGeminiKey = true;
+    console.warn(
+      '[QuizMaster Security] Đang gọi Gemini trực tiếp từ trình duyệt bằng NEXT_PUBLIC_GEMINI_API_KEY. Hãy chuyển sang route /api/gemini để ẩn API key.'
+    );
+  }
+
+  const endpoint = USE_GEMINI_PROXY
+    ? GEMINI_PROXY_URL
+    : `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+  const requestBody = USE_GEMINI_PROXY ? { model: GEMINI_MODEL, payload } : payload;
+
   let delay = 1000;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(apiUrl, {
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
       });
       if (!response.ok) {
         if ((response.status === 429 || response.status >= 500) && attempt < retries) {
@@ -113,7 +160,11 @@ async function callGeminiWithBackoff(payload, retries = 3) {
           delay *= 2;
           continue;
         }
-        throw new Error(`HTTP ${response.status}`);
+        throw new Error(
+          USE_GEMINI_PROXY && response.status === 404
+            ? 'Chưa cấu hình API proxy /api/gemini trên server.'
+            : `HTTP ${response.status}`
+        );
       }
       return await response.json();
     } catch (err) {
@@ -122,9 +173,74 @@ async function callGeminiWithBackoff(payload, retries = 3) {
         delay *= 2;
         continue;
       }
+      if (err?.name === 'AbortError') {
+        throw new Error('Hết thời gian chờ phản hồi từ Gemini AI. Hãy thử giảm số câu hoặc dung lượng file.');
+      }
       throw err;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
+}
+
+// Băm mật khẩu Khách bằng Web Crypto SHA-256 + salt ngẫu nhiên (không lưu plaintext mới)
+function generateSalt(length = 16) {
+  const bytes = new Uint8Array(length);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashPassword(password, salt) {
+  const data = new TextEncoder().encode(`${salt}:${password}`);
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const hashBuf = await window.crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  throw new Error('Trình duyệt không hỗ trợ Web Crypto API để mã hóa mật khẩu.');
+}
+
+async function verifyGuestPassword(accountData, plainPassword) {
+  if (!accountData) return { ok: false, isLegacy: false };
+  if (accountData.passwordHash && accountData.passwordSalt) {
+    const computed = await hashPassword(plainPassword, accountData.passwordSalt);
+    return { ok: computed === accountData.passwordHash, isLegacy: false };
+  }
+  // Tương thích ngược với tài khoản cũ còn lưu trường password plaintext
+  if (typeof accountData.password === 'string') {
+    return { ok: accountData.password === plainPassword, isLegacy: true };
+  }
+  return { ok: false, isLegacy: false };
+}
+
+function getOwnerAllowlist() {
+  const raw = process.env.NEXT_PUBLIC_OWNER_EMAILS || '';
+  return raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function getEnvOwnerAccounts() {
+  const accounts = [];
+  if (process.env.NEXT_PUBLIC_OWNER_USERNAME && process.env.NEXT_PUBLIC_OWNER_PASSWORD) {
+    accounts.push({
+      username: process.env.NEXT_PUBLIC_OWNER_USERNAME,
+      password: process.env.NEXT_PUBLIC_OWNER_PASSWORD,
+      displayName: 'Chủ đề chính',
+    });
+  }
+  if (process.env.NEXT_PUBLIC_OWNER2_USERNAME && process.env.NEXT_PUBLIC_OWNER2_PASSWORD) {
+    accounts.push({
+      username: process.env.NEXT_PUBLIC_OWNER2_USERNAME,
+      password: process.env.NEXT_PUBLIC_OWNER2_PASSWORD,
+      displayName: 'Chủ đề phụ',
+    });
+  }
+  return accounts;
 }
 
 // Tạo câu hỏi trắc nghiệm có cấu trúc JSON bằng Gemini
@@ -164,9 +280,7 @@ explanation giải thích ngắn gọn, dễ hiểu tại sao đáp án đó đ�
   };
 
   const result = await callGeminiWithBackoff(payload);
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Không nhận được dữ liệu từ Gemini API');
-  const parsed = JSON.parse(text);
+  const parsed = safeParseGeminiJSON(result, 'Không nhận được dữ liệu từ Gemini API');
   if (!Array.isArray(parsed)) throw new Error('Định dạng câu hỏi không hợp lệ');
 
   return parsed.slice(0, safeCount).map((q, idx) => ({
@@ -186,11 +300,11 @@ async function explainQuestionWithGemini(q) {
   const prompt = `Bạn là gia sư luyện thi xuất sắc. Hãy giải thích ngắn gọn (2-4 câu), rõ ràng, dễ hiểu bằng tiếng Việt cho câu hỏi trắc nghiệm sau:
 Câu hỏi: ${q.question}
 Các đáp án:
-A. ${q.options[0]}
-B. ${q.options[1]}
-C. ${q.options[2]}
-D. ${q.options[3]}
-Đáp án đúng: ${letters[q.correctIndex]}. ${q.options[q.correctIndex]}`;
+A. ${q.options?.[0] ?? ''}
+B. ${q.options?.[1] ?? ''}
+C. ${q.options?.[2] ?? ''}
+D. ${q.options?.[3] ?? ''}
+Đáp án đúng: ${letters[q.correctIndex] ?? 'A'}. ${q.options?.[q.correctIndex] ?? ''}`;
 
   const payload = {
     contents: [{ parts: [{ text: prompt }] }],
@@ -200,15 +314,18 @@ D. ${q.options[3]}
   return text ? text.trim() : 'Không thể tạo giải thích lúc này.';
 }
 
-// Dùng Gemini AI tự nhận diện đáp án đúng cho các câu chưa có dấu hiệu đáp án
-async function detectMissingAnswersWithGemini(questions) {
-  const payloadQuestions = questions.map((q, i) => ({
-    index: i,
-    question: q.question,
-    options: q.options,
-  }));
+// Dùng Gemini AI tự nhận diện đáp án đúng cho các câu chưa có dấu hiệu đáp án (tự chia chunk 20 câu/lượt)
+async function detectMissingAnswersWithGemini(questions, chunkSize = 20) {
+  const allResults = [];
+  for (let start = 0; start < questions.length; start += chunkSize) {
+    const slice = questions.slice(start, start + chunkSize);
+    const payloadQuestions = slice.map((q, i) => ({
+      index: start + i,
+      question: q.question,
+      options: q.options,
+    }));
 
-  const prompt = `Dưới đây là danh sách các câu hỏi trắc nghiệm chưa có đáp án. Hãy xác định đáp án đúng nhất cho từng câu hỏi.
+    const prompt = `Dưới đây là danh sách các câu hỏi trắc nghiệm chưa có đáp án. Hãy xác định đáp án đúng nhất cho từng câu hỏi.
 Trả về JSON array, mỗi phần tử gồm:
 - index: số thứ tự (giữ nguyên như đầu vào)
 - correctIndex: số nguyên từ 0 đến 3 tương ứng A, B, C, D
@@ -218,45 +335,70 @@ Trả về JSON array, mỗi phần tử gồm:
 Danh sách câu hỏi:
 ${JSON.stringify(payloadQuestions)}`;
 
-  const payload = {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'ARRAY',
-        items: {
-          type: 'OBJECT',
-          properties: {
-            index: { type: 'INTEGER' },
-            correctIndex: { type: 'INTEGER' },
-            level: { type: 'STRING' },
-            explanation: { type: 'STRING' },
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              index: { type: 'INTEGER' },
+              correctIndex: { type: 'INTEGER' },
+              level: { type: 'STRING' },
+              explanation: { type: 'STRING' },
+            },
+            propertyOrdering: ['index', 'correctIndex', 'level', 'explanation'],
           },
-          propertyOrdering: ['index', 'correctIndex', 'level', 'explanation'],
         },
       },
-    },
-  };
+    };
 
-  const result = await callGeminiWithBackoff(payload);
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Không nhận được phản hồi từ Gemini AI');
-  return JSON.parse(text);
-}
-// Tải thư viện ngoài động (mammoth cho .docx, pdf.js cho .pdf)
-function loadExternalScript(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      resolve();
-      return;
+    const result = await callGeminiWithBackoff(payload);
+    const parsed = safeParseGeminiJSON(result, 'Không nhận được phản hồi từ Gemini AI');
+    if (Array.isArray(parsed)) {
+      allResults.push(...parsed);
     }
+  }
+  return allResults;
+}
+// Tải thư viện ngoài động (mammoth cho .docx, pdf.js cho .pdf, jszip cho .pptx)
+// Khuyến nghị dài hạn: cài trực tiếp qua npm (mammoth, pdfjs-dist, jszip) và dùng dynamic import().
+const pendingExternalScripts = new Map();
+function loadExternalScript(src, globalCheck) {
+  if (typeof globalCheck === 'function' && globalCheck()) {
+    return Promise.resolve();
+  }
+  if (pendingExternalScripts.has(src)) {
+    return pendingExternalScripts.get(src);
+  }
+  const existing = document.querySelector(`script[src="${src}"]`);
+  if (existing && existing.dataset.loaded === 'true') {
+    return Promise.resolve();
+  }
+  if (existing) {
+    existing.remove();
+  }
+  const promise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
     script.src = src;
     script.async = true;
-    script.onload = resolve;
-    script.onerror = reject;
+    script.crossOrigin = 'anonymous';
+    script.onload = () => {
+      script.dataset.loaded = 'true';
+      pendingExternalScripts.delete(src);
+      resolve();
+    };
+    script.onerror = () => {
+      script.remove();
+      pendingExternalScripts.delete(src);
+      reject(new Error(`Không thể tải thư viện từ ${src}`));
+    };
     document.head.appendChild(script);
   });
+  pendingExternalScripts.set(src, promise);
+  return promise;
 }
 
 // Trích xuất HTML/văn bản từ tệp Word (.docx), PDF (.pdf) hoặc TXT (.txt)
@@ -264,7 +406,7 @@ async function extractContentFromFile(file) {
   const name = file.name.toLowerCase();
 
   if (name.endsWith('.docx')) {
-    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js');
+    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js', () => Boolean(window.mammoth));
     const arrayBuffer = await file.arrayBuffer();
     const result = await window.mammoth.convertToHtml(
       { arrayBuffer },
@@ -279,7 +421,7 @@ async function extractContentFromFile(file) {
   }
 
   if (name.endsWith('.pdf')) {
-    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+    await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js', () => Boolean(window.pdfjsLib));
     window.pdfjsLib.GlobalWorkerOptions.workerSrc =
       'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     const arrayBuffer = await file.arrayBuffer();
@@ -310,7 +452,7 @@ async function extractContentFromFile(file) {
   return { type: 'text', content: text };
 }
 async function extractPptxSlidesText(file) {
-  await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+  await loadExternalScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', () => Boolean(window.JSZip));
   const buffer = await file.arrayBuffer();
   const zip = await window.JSZip.loadAsync(buffer);
   const slideFiles = Object.keys(zip.files)
@@ -347,6 +489,8 @@ async function generateQuestionsFromLecture({
   fillWithAI = false,
 }) {
   const targetCount = Math.max(1, Math.min(100, Number(count) || 10));
+  const MAX_LECTURE_CHARS = 35000;
+  let wasTruncated = false;
   const parts = [];
 
   const scopeNote =
@@ -376,7 +520,9 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
   });
 
   if (extraText && extraText.trim()) {
-    parts.push({ text: `Nội dung bổ sung:\n${extraText.trim().slice(0, 35000)}` });
+    const trimmed = extraText.trim();
+    if (trimmed.length > MAX_LECTURE_CHARS) wasTruncated = true;
+    parts.push({ text: `Nội dung bổ sung:\n${trimmed.slice(0, MAX_LECTURE_CHARS)}` });
   }
 
   if (file) {
@@ -386,7 +532,8 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
       if (!slideText.trim()) {
         throw new Error('Không đọc được chữ trong .pptx. Hãy xuất sang PDF hoặc ảnh slide.');
       }
-      parts.push({ text: `Nội dung trích xuất từ PowerPoint:\n${slideText.slice(0, 35000)}` });
+      if (slideText.length > MAX_LECTURE_CHARS) wasTruncated = true;
+      parts.push({ text: `Nội dung trích xuất từ PowerPoint:\n${slideText.slice(0, MAX_LECTURE_CHARS)}` });
     } else if (lower.endsWith('.pdf') || /\.(png|jpe?g|webp)$/i.test(lower)) {
       const base64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -403,7 +550,9 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
     } else {
       const extracted = await extractContentFromFile(file);
       const raw = extracted.type === 'html' ? extracted.content.replace(/<[^>]+>/g, ' ') : extracted.content;
-      parts.push({ text: `Nội dung tài liệu:\n${String(raw || '').slice(0, 35000)}` });
+      const rawStr = String(raw || '');
+      if (rawStr.length > MAX_LECTURE_CHARS) wasTruncated = true;
+      parts.push({ text: `Nội dung tài liệu:\n${rawStr.slice(0, MAX_LECTURE_CHARS)}` });
     }
   }
 
@@ -430,14 +579,12 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
   };
 
   const result = await callGeminiWithBackoff(payload);
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Gemini không trả về câu hỏi từ bài giảng.');
-  const parsed = JSON.parse(text);
+  const parsed = safeParseGeminiJSON(result, 'Gemini không trả về câu hỏi từ bài giảng.');
   if (!Array.isArray(parsed)) throw new Error('Định dạng dữ liệu không hợp lệ.');
 
   const capped = parsed.slice(0, targetCount);
 
-  return capped.map((q, idx) => {
+  const questions = capped.map((q, idx) => {
     const unitLabel = String(q.unitLabel || '').trim() || null;
     const unitType =
       q.unitType === 'chapter' || q.unitType === 'lesson'
@@ -467,9 +614,37 @@ explanation giải thích ngắn gọn theo nội dung slide/tài liệu.`,
       detectedBy: fillWithAI ? 'ai-fill' : 'ai',
     };
   });
-}// Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
+
+  return { questions, truncated: wasTruncated };
+}
+
+// Chia văn bản đề thi dài theo ranh giới câu hỏi để tránh chạm giới hạn token
+function splitQuizTextIntoChunks(rawText, maxChunkChars = 14000) {
+  const text = String(rawText || '').trim();
+  if (text.length <= maxChunkChars) return [text];
+  const blocks = text.split(/\n(?=(?:Câu|Question)\s*\d+[:.)]|\d+[:.)]\s+)/i);
+  const chunks = [];
+  let current = '';
+  for (const block of blocks) {
+    if (current && current.length + block.length + 1 > maxChunkChars) {
+      chunks.push(current.trim());
+      current = block;
+    } else {
+      current += (current ? '\n' : '') + block;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.length > 0 ? chunks : [text];
+}
+
+// Phân tích đề thi thông minh toàn diện bằng Gemini AI (tự tách câu, ghép bảng đáp án, phân loại mức độ)
 async function parseAndAnalyzeQuizWithGemini(rawText) {
-  const prompt = `Bạn là chuyên gia số hóa đề thi trắc nghiệm. Hãy đọc toàn bộ văn bản đề thi dưới đây và trích xuất thành danh sách câu hỏi chuẩn JSON.
+  const chunks = splitQuizTextIntoChunks(rawText, 14000);
+  const collected = [];
+
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const chunkText = chunks[cIdx];
+    const prompt = `Bạn là chuyên gia số hóa đề thi trắc nghiệm. Hãy đọc toàn bộ văn bản đề thi dưới đây và trích xuất thành danh sách câu hỏi chuẩn JSON.
 
 Yêu cầu bắt buộc:
 1. Nhận diện mọi định dạng câu hỏi (Câu 1, 1., 1), có hoặc không có tiêu đề, đáp án nằm dọc hoặc nằm ngang cùng 1 dòng).
@@ -478,50 +653,56 @@ Yêu cầu bắt buộc:
 4. Phân loại chính xác level: "nb" (Nhận biết), "th" (Thông hiểu), "vd" (Vận dụng).
 5. Viết explanation ngắn gọn (2-3 câu): giải thích tại sao đúng, mẹo nhớ nhanh hoặc phân biệt với đáp án dễ nhầm.
 
-Văn bản đề thi:
-${rawText}`;
+Văn bản đề thi${chunks.length > 1 ? ` (Phần ${cIdx + 1}/${chunks.length})` : ''}:
+${chunkText}`;
 
-  const payload = {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'ARRAY',
-        items: {
-          type: 'OBJECT',
-          properties: {
-            question: { type: 'STRING' },
-            options: { type: 'ARRAY', items: { type: 'STRING' } },
-            correctIndex: { type: 'INTEGER' },
-            level: { type: 'STRING' },
-            explanation: { type: 'STRING' },
-            detectedBy: { type: 'STRING' },
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              question: { type: 'STRING' },
+              options: { type: 'ARRAY', items: { type: 'STRING' } },
+              correctIndex: { type: 'INTEGER' },
+              level: { type: 'STRING' },
+              explanation: { type: 'STRING' },
+              detectedBy: { type: 'STRING' },
+            },
+            propertyOrdering: ['question', 'options', 'correctIndex', 'level', 'explanation', 'detectedBy'],
           },
-          propertyOrdering: ['question', 'options', 'correctIndex', 'level', 'explanation', 'detectedBy'],
         },
       },
-    },
-  };
+    };
 
-  const result = await callGeminiWithBackoff(payload);
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Gemini không trả về dữ liệu phân tích.');
+    const result = await callGeminiWithBackoff(payload);
+    const parsed = safeParseGeminiJSON(result, 'Gemini không trả về dữ liệu phân tích.');
+    if (!Array.isArray(parsed)) throw new Error('Dữ liệu AI trả về không đúng định dạng mảng.');
+    collected.push(...parsed);
+  }
 
-  const parsed = JSON.parse(text);
-  if (!Array.isArray(parsed)) throw new Error('Dữ liệu AI trả về không đúng định dạng mảng.');
-
-  return parsed.map((q, idx) => ({
-    id: `smart-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-    question: String(q.question || '').trim(),
-    options: Array.isArray(q.options) && q.options.length >= 2 ? q.options.map(String) : ['A', 'B', 'C', 'D'],
-    correctIndex: typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < (q.options?.length || 4) ? q.correctIndex : 0,
-    level: null,
-levelClassified: false,
-    explanation: String(q.explanation || '').trim(),
-    hasDetectedAnswer: true,
-    detectedBy: q.detectedBy || 'ai',
-  }));
-} 
+  return collected.map((q, idx) => {
+    const validLevel = ['nb', 'th', 'vd'].includes(q.level) ? q.level : null;
+    const opts = Array.isArray(q.options) && q.options.length >= 2 ? q.options.map(String) : ['A', 'B', 'C', 'D'];
+    return {
+      id: `smart-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      question: String(q.question || '').trim(),
+      options: opts,
+      correctIndex:
+        typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex < opts.length
+          ? q.correctIndex
+          : 0,
+      level: validLevel,
+      levelClassified: Boolean(validLevel),
+      explanation: String(q.explanation || '').trim(),
+      hasDetectedAnswer: true,
+      detectedBy: q.detectedBy || 'ai',
+    };
+  });
+}
 
 
 
@@ -720,6 +901,12 @@ function shuffleArray(arr) {
 }
 
 function getLevelBadge(level) {
+  if (level === 'nb') {
+    return {
+      label: 'Nhận biết',
+      cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+    };
+  }
   if (level === 'th') {
     return {
       label: 'Thông hiểu',
@@ -733,52 +920,125 @@ function getLevelBadge(level) {
     };
   }
   return {
-    label: 'Nhận biết',
-    cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+    label: 'Chưa phân loại',
+    cls: 'bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-400/30',
   };
 }
 
-// Mã hóa / giải mã đề thi thành chuỗi di động tự chứa (hoạt động cả khi mất mạng hoặc đổi phiên Preview)
-function encodeExamToCode(exam) {
-  const payload = {
+function computeQuizScore(quiz) {
+  const questions = quiz?.questions || [];
+  const answers = quiz?.answers || {};
+  const correct = questions.reduce(
+    (sum, q, idx) => (answers[idx] === q.correctIndex ? sum + 1 : sum),
+    0
+  );
+  const total = questions.length;
+  const score = total > 0 ? Number(((correct / total) * 10).toFixed(2)) : 0;
+  return { correct, total, score };
+}
+
+function sortLeaderboard(rows = []) {
+  return [...rows].sort((a, b) => {
+    if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0);
+    if ((a.timeSeconds || 0) !== (b.timeSeconds || 0)) return (a.timeSeconds || 0) - (b.timeSeconds || 0);
+    return (b.createdAt || 0) - (a.createdAt || 0);
+  });
+}
+
+function examFingerprint(exam) {
+  const firstQ = normalizeQuestionKey(exam?.questions?.[0]?.question || '');
+  const lastQ = normalizeQuestionKey(exam?.questions?.[exam.questions.length - 1]?.question || '');
+  return `${normalizeQuestionKey(exam?.title || '')}|${exam?.questions?.length || 0}|${firstQ.slice(0, 40)}|${lastQ.slice(0, 40)}`;
+}
+
+// Mã hóa / giải mã đề thi thành chuỗi di động tự chứa (ưu tiên nén gzip QM2:, tương thích ngược QM1:)
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64.trim());
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+function buildDecodedExamObject(data) {
+  if (!data || !Array.isArray(data.q)) return null;
+  return {
+    id: `portable-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title: data.t || 'Đề thi được chia sẻ',
+    subject: data.s || 'Tổng hợp',
+    createdAt: Date.now(),
+    questions: data.q.map((item, idx) => {
+      const validLevel = ['nb', 'th', 'vd'].includes(item.l) ? item.l : null;
+      return {
+        id: `pq-${Date.now()}-${idx}`,
+        question: item.q || '',
+        options: Array.isArray(item.o) ? item.o : [],
+        correctIndex: typeof item.c === 'number' ? item.c : 0,
+        level: validLevel,
+        levelClassified: Boolean(validLevel),
+        explanation: item.e || '',
+        unitLabel: item.u || null,
+        chapter: item.u || null,
+      };
+    }),
+  };
+}
+
+function encodeExamPayload(exam) {
+  return JSON.stringify({
     t: exam.title,
     s: exam.subject || 'Tổng hợp',
     q: (exam.questions || []).map((item) => ({
       q: item.question,
       o: item.options,
       c: item.correctIndex,
-      l: item.level || 'nb',
+      l: ['nb', 'th', 'vd'].includes(item.level) ? item.level : '',
       e: item.explanation || '',
+      ...(item.unitLabel || item.chapter ? { u: item.unitLabel || item.chapter } : {}),
     })),
-  };
-  const jsonStr = JSON.stringify(payload);
-  const bytes = new TextEncoder().encode(jsonStr);
-  let binary = '';
-  bytes.forEach((b) => (binary += String.fromCharCode(b)));
-  return 'QM1:' + btoa(binary);
+  });
 }
 
-function decodeExamFromCode(code) {
-  if (!code || !code.startsWith('QM1:')) return null;
-  const binary = atob(code.slice(4).trim());
-  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  const jsonStr = new TextDecoder().decode(bytes);
-  const data = JSON.parse(jsonStr);
-  if (!data || !Array.isArray(data.q)) return null;
-  return {
-    id: `portable-${Date.now()}`,
-    title: data.t || 'Đề thi được chia sẻ',
-    subject: data.s || 'Tổng hợp',
-    createdAt: Date.now(),
-    questions: data.q.map((item, idx) => ({
-      id: `pq-${Date.now()}-${idx}`,
-      question: item.q || '',
-      options: Array.isArray(item.o) ? item.o : [],
-      correctIndex: typeof item.c === 'number' ? item.c : 0,
-      level: ['nb', 'th', 'vd'].includes(item.l) ? item.l : 'nb',
-      explanation: item.e || '',
-    })),
-  };
+function encodeExamToCode(exam) {
+  const bytes = new TextEncoder().encode(encodeExamPayload(exam));
+  return 'QM1:' + bytesToBase64(bytes);
+}
+
+async function encodeExamToCodeAsync(exam) {
+  const bytes = new TextEncoder().encode(encodeExamPayload(exam));
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+      const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+      return 'QM2:' + bytesToBase64(compressed);
+    } catch (e) {}
+  }
+  return 'QM1:' + bytesToBase64(bytes);
+}
+
+async function decodeExamFromCodeAsync(code) {
+  const trimmed = String(code || '').trim();
+  if (trimmed.startsWith('QM2:')) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Trình duyệt này chưa hỗ trợ giải nén mã QM2.');
+    }
+    const compressed = base64ToBytes(trimmed.slice(4));
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const jsonStr = await new Response(stream).text();
+    return buildDecodedExamObject(JSON.parse(jsonStr));
+  }
+  if (trimmed.startsWith('QM1:')) {
+    const bytes = base64ToBytes(trimmed.slice(4));
+    const jsonStr = new TextDecoder().decode(bytes);
+    return buildDecodedExamObject(JSON.parse(jsonStr));
+  }
+  return null;
 }
 
 function HighlightText({ text, query }) {
@@ -840,8 +1100,29 @@ function parseRawQuizText(rawInput, isHtml = false) {
     const line = entry.text;
     const html = entry.html;
 
-    const qMatch = line.match(/^(?:Câu|Question)\s*\d+[:.)]\s*(.+)/i);
-    if (qMatch) {
+    // Bắt bảng đáp án cuối đề dạng: "1-A 2-B 3.C" hoặc "1A 2B"
+    const keyPairs = Array.from(line.matchAll(/(?:^|\s)(\d{1,3})\s*[-.:)]?\s*([A-D])(?=\s|,|;|$)/gi));
+    if (
+      keyPairs.length >= 2 &&
+      (questions.length > 0 || (current && current.options.length >= 2)) &&
+      !/^(?:Câu|Question)\s*\d+/i.test(line)
+    ) {
+      pushCurrent();
+      current = null;
+      keyPairs.forEach((m) => {
+        const qNum = Number(m[1]) - 1;
+        const ansIdx = letters.indexOf(m[2].toUpperCase());
+        if (questions[qNum] && !questions[qNum].hasDetectedAnswer && ansIdx >= 0) {
+          questions[qNum].correctIndex = ansIdx;
+          questions[qNum].hasDetectedAnswer = true;
+          questions[qNum].detectedBy = 'key';
+        }
+      });
+      continue;
+    }
+
+    const qMatch = line.match(/^(?:(?:Câu|Question)\s*\d+[:.)]?|\d+[:.)])\s*(.+)/i);
+    if (qMatch && !/^\d+[.,]\d/.test(line)) {
       pushCurrent();
       current = {
         id: `parse-${Date.now()}-${questions.length}-${Math.random().toString(36).slice(2, 5)}`,
@@ -851,13 +1132,43 @@ function parseRawQuizText(rawInput, isHtml = false) {
         hasDetectedAnswer: false,
         detectedBy: null, // 'bold' | 'italic' | 'highlight' | 'asterisk' | 'key' | 'ai'
         level: null,
-levelClassified: false,
+        levelClassified: false,
         explanation: '',
       };
       continue;
     }
 
     if (!current) continue;
+
+    // Hỗ trợ nhiều đáp án nằm ngang trên cùng 1 dòng (VD: "A. ...   B. ...   C. ...   D. ...")
+    const inlineMatches = Array.from(
+      line.matchAll(/(?:^|\s{2,}|\t)(\*?)([A-D])[:.)]\s*([^\t]+?)(?=(?:\s{2,}|\t)\*?[A-D][:.)]|$)/gi)
+    );
+    if (inlineMatches.length >= 2) {
+      inlineMatches.forEach((m) => {
+        const hasLeadingStar = Boolean(m[1]);
+        const idx = letters.indexOf(m[2].toUpperCase());
+        let optText = m[3].trim();
+        let marker = hasLeadingStar ? 'asterisk' : null;
+        if (optText.startsWith('*') || optText.endsWith('*')) {
+          marker = 'asterisk';
+          optText = optText.replace(/^\*+|\*+$/g, '').trim();
+        }
+        if (/\*\*.+\*\*/.test(optText)) {
+          marker = marker || 'bold';
+          optText = optText.replace(/\*\*(.+?)\*\*/g, '$1').trim();
+        }
+        if (idx >= 0) {
+          current.options[idx] = optText;
+          if (marker && !current.hasDetectedAnswer) {
+            current.correctIndex = idx;
+            current.hasDetectedAnswer = true;
+            current.detectedBy = marker;
+          }
+        }
+      });
+      continue;
+    }
 
     // Kiểm tra đáp án có thể bắt đầu bằng dấu * (VD: *A. Hà Nội)
     const optMatch = line.match(/^(\*?)\s*([A-D])[:.)]\s*(.+)/i);
@@ -971,29 +1282,24 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Cấu hình tài khoản Chủ mặc định (bạn có thể đổi tên / mật khẩu tại đây)
-  const OWNER_ACCOUNTS = useMemo(
-  () => [
-    {
-      username: 'quoc86023',
-      password: process.env.NEXT_PUBLIC_OWNER_PASSWORD || 'mk@16032k7',
-      displayName: 'Chủ đề chính',
-    },
-    {
-      username: 'accphu2',
-      password: process.env.NEXT_PUBLIC_OWNER2_PASSWORD || 'mk@16042k7',
-      displayName: 'Chủ đề phụ',
-    },
-  ],
-  []
-);
-  // Toast thông báo (thay thế alert)
+  // Tài khoản Chủ đọc từ env (không hardcode mật khẩu trong mã nguồn).
+  // Khuyến nghị dùng Firebase Authentication (Email/Password) thay cho biến NEXT_PUBLIC_*.
+  const OWNER_ACCOUNTS = useMemo(() => getEnvOwnerAccounts(), []);
+  const OWNER_EMAIL_ALLOWLIST = useMemo(() => getOwnerAllowlist(), []);
+
+  // Toast thông báo (thay thế alert, dùng ref hủy timer cũ tránh race condition)
   const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
   const showToast = useCallback((message, type = 'info') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ message, type, id: Date.now() });
-    setTimeout(() => {
-      setToast((prev) => (prev && Date.now() - prev.id >= 2900 ? null : prev));
-    }, 3000);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+  useEffect(() => () => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
   }, []);
 
   // Firebase state
@@ -1064,37 +1370,67 @@ const [matrixPosition, setMatrixPosition] = useState('right'); // giữ lại đ
   useEffect(() => {
     if (!isDraggingMatrix) return;
 
+    const computeSnapZone = (x, y) => {
+      if (y < window.innerHeight * 0.18) return 'top';
+      if (y > window.innerHeight * 0.75) return 'bottom';
+      if (x < window.innerWidth / 2) return 'left';
+      return 'right';
+    };
+
     const handleMove = (e) => {
       const nextX = Math.max(8, Math.min(window.innerWidth - 100, e.clientX - dragOffsetRef.current.dx));
       const nextY = Math.max(8, Math.min(window.innerHeight - 50, e.clientY - dragOffsetRef.current.dy));
       setMatrixCoords({ x: nextX, y: nextY });
-
-      // Kéo lên đầu trang (< 18%) hoặc xuống cuối trang (> 75%) -> tự xếp hàng ngang
-      if (nextY < window.innerHeight * 0.18) {
-        setMatrixPosition('top');
-      } else if (nextY > window.innerHeight * 0.75) {
-        setMatrixPosition('bottom');
-      } else if (nextX < window.innerWidth / 2) {
-        setMatrixPosition('left');
-      } else {
-        setMatrixPosition('right');
-      }
     };
 
-    const handleUp = () => setIsDraggingMatrix(false);
+    const handleUp = () => {
+      setMatrixCoords((curr) => {
+        if (curr.x !== null && curr.y !== null) {
+          const zone = computeSnapZone(curr.x, curr.y);
+          setMatrixPosition(zone);
+          if (zone === 'top' || zone === 'bottom') {
+            return { x: null, y: null };
+          }
+        }
+        return curr;
+      });
+      setIsDraggingMatrix(false);
+    };
+
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
     };
-  }, [isDraggingMatrix]); 
+  }, [isDraggingMatrix]);
   // activeQuiz: { title, mode, useAI, questions: [], answers: { [qIdx]: optIdx }, currentIndex, elapsedSeconds, submitted, savedToLB }
   const [aiExplanations, setAiExplanations] = useState({}); // { [qId]: string }
   const [loadingAIExplain, setLoadingAIExplain] = useState(null); // qId
 
-  // Lịch sử làm bài cục bộ
-  const [history, setHistory] = useState([]);
+  // Lịch sử làm bài cục bộ (tự lưu localStorage)
+  const [history, setHistory] = useState(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const saved = JSON.parse(localStorage.getItem('quizmaster_history') || '[]');
+      return Array.isArray(saved) ? saved : [];
+    } catch (e) {
+      return [];
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('quizmaster_history', JSON.stringify(history.slice(0, 100)));
+    } catch (e) {}
+  }, [history]);
+
+  // Modal sửa từng câu hỏi (trong Kho Đề hoặc Bản nháp) & đặt lại mật khẩu Khách
+  const [editQuestionModal, setEditQuestionModal] = useState(null);
+  // { source: 'draft' | 'exam', examId?, index, question, options, correctIndex, level, explanation, unitLabel }
+  const [resetPassModal, setResetPassModal] = useState(null); // { username, displayName, newPass }
+  const [isTruncatedWarning, setIsTruncatedWarning] = useState(false);
 
   // Nhập đề & tạo câu hỏi AI
   const [importMode, setImportMode] = useState('ai'); // 'ai' | 'text'
@@ -1162,8 +1498,7 @@ const [selectedUnits, setSelectedUnits] = useState([]); // [] = tất cả
         };
 
         const res = await callGeminiWithBackoff(payload);
-        const raw = res?.candidates?.[0]?.content?.parts?.[0]?.text;
-        const list = raw ? JSON.parse(raw) : [];
+        const list = safeParseGeminiJSON(res, 'Không thể đọc kết quả phân loại từ AI.');
         if (Array.isArray(list)) {
           list.forEach((item) => {
             const targetIdx = start + Number(item.index);
@@ -1197,9 +1532,8 @@ const [selectedUnits, setSelectedUnits] = useState([]); // [] = tất cả
       if (!isHtml) {
         setRawText(extracted.content);
       } else {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = extracted.content;
-        setRawText(tmp.innerText || tmp.textContent || '');
+        const parsedDoc = new DOMParser().parseFromString(extracted.content, 'text/html');
+        setRawText(parsedDoc.body?.textContent || '');
       }
 
       let parsed = parseRawQuizText(extracted.content, isHtml);
@@ -1230,10 +1564,12 @@ const [selectedUnits, setSelectedUnits] = useState([]); // [] = tất cả
             const localIdx = missingIndices.indexOf(globalIdx);
             if (localIdx !== -1 && mapByLocalIdx[localIdx]) {
               const r = mapByLocalIdx[localIdx];
+              const validLevel = ['nb', 'th', 'vd'].includes(r.level) ? r.level : q.level;
               return {
                 ...q,
                 correctIndex: typeof r.correctIndex === 'number' && r.correctIndex >= 0 && r.correctIndex <= 3 ? r.correctIndex : q.correctIndex,
-                level: ['nb', 'th', 'vd'].includes(r.level) ? r.level : q.level,
+                level: validLevel,
+                levelClassified: Boolean(validLevel),
                 explanation: q.explanation || r.explanation || '',
                 hasDetectedAnswer: true,
                 detectedBy: 'ai',
@@ -1338,21 +1674,16 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
     return () => unsub();
   }, []);
 
-  // Firebase Leaderboard Snapshot (RULE 1 & RULE 2)
+  // Firebase Leaderboard Snapshot (giới hạn 100 bản ghi mới/cao nhất)
   useEffect(() => {
     if (!isFirebaseConfigured || !db || !user) return;
-    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+    const colRef = query(collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard'), limit(100));
     const unsub = onSnapshot(
       colRef,
       (snapshot) => {
         const rows = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
         if (rows.length > 0) {
-          // Sắp xếp trong JS (không dùng orderBy phức tạp)
-          rows.sort((a, b) => {
-            if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0);
-            return (a.timeSeconds || 0) - (b.timeSeconds || 0);
-          });
-          setLeaderboard(rows);
+          setLeaderboard(sortLeaderboard(rows));
         }
       },
       (err) => {
@@ -1362,29 +1693,27 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
     return () => unsub();
   }, [user]);
 
-  // Firebase Public Exams Real-time Snapshot (Tài khoản Chủ sửa -> Tài khoản Khách tự cập nhật)
+  // Firebase Public Exams Real-time Snapshot (đồng bộ cả khi Chủ xóa hết đề trên đám mây)
   useEffect(() => {
     if (!isFirebaseConfigured || !db || !user) return;
-    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'public_exams');
+    const colRef = query(collection(db, 'artifacts', appId, 'public', 'data', 'public_exams'), limit(200));
     const unsub = onSnapshot(
       colRef,
       (snapshot) => {
         const rows = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        if (rows.length > 0) {
-          rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          setExams((prev) => {
-            let localPortables = [];
-            try {
-              localPortables = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
-            } catch (e) {}
-            const remoteIds = new Set(rows.map((r) => r.id));
-            const keptLocal = [
-              ...localPortables,
-              ...prev.filter((p) => String(p.id).startsWith('portable-') || String(p.id).startsWith('shared-')),
-            ].filter((item, idx, arr) => !remoteIds.has(item.id) && arr.findIndex((x) => x.id === item.id) === idx);
-            return [...keptLocal, ...rows];
-          });
-        }
+        rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        setExams((prev) => {
+          let localPortables = [];
+          try {
+            localPortables = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
+          } catch (e) {}
+          const remoteIds = new Set(rows.map((r) => r.id));
+          const keptLocal = [
+            ...localPortables,
+            ...prev.filter((p) => String(p.id).startsWith('portable-') || String(p.id).startsWith('shared-')),
+          ].filter((item, idx, arr) => !remoteIds.has(item.id) && arr.findIndex((x) => x.id === item.id) === idx);
+          return [...keptLocal, ...rows];
+        });
       },
       (err) => {
         console.debug('Public exams snapshot error:', err);
@@ -1402,14 +1731,21 @@ const smartQuestions = await parseAndAnalyzeQuizWithGemini(rawText);
   // Tải danh sách tài khoản Khách từ Firestore (khi là Chủ)
   useEffect(() => {
     if (!isFirebaseConfigured || !db || !user || userRole !== 'owner') return;
-    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'guest_accounts');
-    const unsub = onSnapshot(colRef, (snapshot) => {
-      const rows = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setGuestAccounts(rows);
-    });
+    const colRef = query(collection(db, 'artifacts', appId, 'public', 'data', 'guest_accounts'), limit(200));
+    const unsub = onSnapshot(
+      colRef,
+      (snapshot) => {
+        const rows = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+        rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        setGuestAccounts(rows);
+      },
+      (err) => {
+        console.debug('Guest accounts snapshot error:', err);
+        showToast('Không thể đọc danh sách tài khoản Khách (kiểm tra quyền Firestore).', 'error');
+      }
+    );
     return () => unsub();
-  }, [user, userRole]);
+  }, [user, userRole, showToast]);
 
   // Đăng nhập thống nhất (Bắt buộc Tên tài khoản + Mật khẩu)
   const handleUnifiedLogin = async (e) => {
@@ -1440,10 +1776,15 @@ if (matchedOwner) {
   return;
 }
 
-      // 2. Đăng nhập bằng Email/Password Firebase cho Chủ
+      // 2. Đăng nhập bằng Email/Password Firebase cho Chủ (có hỗ trợ allowlist NEXT_PUBLIC_OWNER_EMAILS)
       if (uname.includes('@') && isFirebaseConfigured && auth) {
         try {
           await signInWithEmailAndPassword(auth, uname, pwd);
+          if (OWNER_EMAIL_ALLOWLIST.length > 0 && !OWNER_EMAIL_ALLOWLIST.includes(uname)) {
+            await signOut(auth).catch(() => {});
+            setLoginError('Email này không nằm trong danh sách tài khoản Chủ được phép.');
+            return;
+          }
           setUserRole('owner');
           setCurrentUsername(uname);
           setActiveTab('kho-de');
@@ -1452,21 +1793,24 @@ if (matchedOwner) {
         } catch (err) {}
       }
 
-      // 3. Tài khoản Khách do Chủ cấp trên Firestore
+      // 3. Tài khoản Khách do Chủ cấp trên Firestore (xác minh SHA-256 hash + salt)
       if (isFirebaseConfigured && db) {
         if (auth && !auth.currentUser) {
           await signInAnonymously(auth);
         }
-        const snap = await getDoc(
-          doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', uname)
-        );
-       if (snap.exists() && snap.data().password === pwd) {
-          setUserRole('guest');
-          setCurrentUsername(snap.data().username);
-          setAllowedSubjects(Array.isArray(snap.data().allowedSubjects) ? snap.data().allowedSubjects : []);
-          setActiveTab('kho-de');
-          showToast(`Chào mừng ${snap.data().displayName || uname}!`, 'success');
-          return;
+        const guestRef = doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', uname);
+        const snap = await getDoc(guestRef);
+        if (snap.exists()) {
+          const data = snap.data();
+          const check = await verifyGuestPassword(data, pwd);
+          if (check.ok) {
+            setUserRole('guest');
+            setCurrentUsername(data.username);
+            setAllowedSubjects(Array.isArray(data.allowedSubjects) ? data.allowedSubjects : []);
+            setActiveTab('kho-de');
+            showToast(`Chào mừng ${data.displayName || uname}!`, 'success');
+            return;
+          }
         }
       }
 
@@ -1491,18 +1835,44 @@ if (matchedOwner) {
       return;
     }
     try {
+      const salt = generateSalt(16);
+      const passwordHash = await hashPassword(newGuestPass.trim(), salt);
       await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', cleanUser), {
         username: cleanUser,
-        password: newGuestPass.trim(),
+        passwordHash,
+        passwordSalt: salt,
+        allowedSubjects: [],
         displayName: newGuestName.trim() || cleanUser,
         createdAt: Date.now(),
       });
       setNewGuestUser('');
       setNewGuestPass('');
       setNewGuestName('');
-      showToast(`Đã tạo tài khoản khách "${cleanUser}"!`, 'success');
+      showToast(`Đã tạo tài khoản khách "${cleanUser}" (đã mã hóa mật khẩu)!`, 'success');
     } catch (err) {
       showToast('Không thể tạo tài khoản khách.', 'error');
+    }
+  };
+
+  // Chủ đặt lại mật khẩu Khách (lưu dạng SHA-256 + salt)
+  const handleResetGuestPassword = async (e) => {
+    e.preventDefault();
+    if (!resetPassModal || !resetPassModal.newPass.trim()) {
+      showToast('Vui lòng nhập mật khẩu mới!', 'error');
+      return;
+    }
+    if (!isFirebaseConfigured || !db || userRole !== 'owner') return;
+    try {
+      const salt = generateSalt(16);
+      const passwordHash = await hashPassword(resetPassModal.newPass.trim(), salt);
+      await updateDoc(
+        doc(db, 'artifacts', appId, 'public', 'data', 'guest_accounts', resetPassModal.username),
+        { passwordHash, passwordSalt: salt, password: null }
+      );
+      showToast(`Đã đặt lại mật khẩu cho "${resetPassModal.username}"!`, 'success');
+      setResetPassModal(null);
+    } catch (err) {
+      showToast('Không thể đặt lại mật khẩu.', 'error');
     }
   };
 
@@ -1534,15 +1904,29 @@ if (matchedOwner) {
     }
   };
 
- const handleLogoutRole = () => {
+  const handleLogoutRole = async () => {
     setUserRole(null);
     setCurrentUsername('');
-    setAllowedSubjects([]); 
+    setAllowedSubjects([]);
+    setGuestAccounts([]);
+    setDraftQuestions([]);
+    setPreviewExam(null);
+    setEditExamModal(null);
+    setEditQuestionModal(null);
+    setShareModal(null);
+    setConfigModal(null);
+    setResetPassModal(null);
     setLoginUsername('');
     setLoginPassword('');
     setLoginError('');
     setActiveTab('kho-de');
     setActiveQuiz(null);
+    if (isFirebaseConfigured && auth?.currentUser && !auth.currentUser.isAnonymous) {
+      try {
+        await signOut(auth);
+        await signInAnonymously(auth);
+      } catch (e) {}
+    }
   };
 
  const examsRef = useRef(exams);
@@ -1713,7 +2097,7 @@ setConfigModal({ title: exam.title, questions: exam.questions });
  setConfigModal({ title, questions: mergedQuestions });
   };
 
-  const handleCopyFallback = async (text) => {
+  const handleCopyFallback = async (text, onCopied = setCopiedShareUrl, label = 'liên kết chia sẻ') => {
     let success = false;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1739,12 +2123,15 @@ setConfigModal({ title: exam.title, questions: exam.questions });
       }
     }
     if (success) {
-      setCopiedShareUrl(true);
-      showToast('Đã sao chép liên kết chia sẻ!', 'success');
-      setTimeout(() => setCopiedShareUrl(false), 2500);
+      if (typeof onCopied === 'function') {
+        onCopied(true);
+        setTimeout(() => onCopied(false), 2500);
+      }
+      showToast(`Đã sao chép ${label}!`, 'success');
     } else {
-      showToast('Hãy bôi đen và sao chép liên kết trong ô bên dưới.', 'info');
+      showToast(`Hãy bôi đen và sao chép ${label} trong ô bên dưới.`, 'info');
     }
+    return success;
   };
 
   const handleShareExam = async (exam) => {
@@ -1759,9 +2146,13 @@ setConfigModal({ title: exam.title, questions: exam.questions });
     let portableCode = '';
 
     try {
-      portableCode = encodeExamToCode(exam);
+      portableCode = await encodeExamToCodeAsync(exam);
     } catch (e) {
-      portableCode = '';
+      try {
+        portableCode = encodeExamToCode(exam);
+      } catch (e2) {
+        portableCode = '';
+      }
     }
 
     if (isFirebaseConfigured && db && user) {
@@ -1788,11 +2179,6 @@ setConfigModal({ title: exam.title, questions: exam.questions });
     setLocalSharedExams((prev) => ({ ...prev, [shareId]: exam }));
 
     setShareModal({ title: exam.title, url: shareUrl, shareId, portableCode, isOnlineSaved, loading: false });
-    if (portableCode) {
-      await handleCopyFallback(portableCode);
-      setCopiedPortable(true);
-      setTimeout(() => setCopiedPortable(false), 2500);
-    }
   };
 
   const handleOpenByShareCode = async (e) => {
@@ -1803,18 +2189,22 @@ setConfigModal({ title: exam.title, questions: exam.questions });
       return;
     }
 
-    // 1. Nếu là Mã di động tự chứa (QM1:...) thì giải mã mở ngay, không cần Firebase
-    if (code.startsWith('QM1:')) {
+    // 1. Nếu là Mã di động tự chứa (QM2: nén gzip hoặc QM1: cũ) thì giải mã mở ngay
+    if (code.startsWith('QM2:') || code.startsWith('QM1:')) {
       try {
-        const decodedExam = decodeExamFromCode(code);
+        const decodedExam = await decodeExamFromCodeAsync(code);
         if (decodedExam && decodedExam.questions.length > 0) {
+          const decodedFp = examFingerprint(decodedExam);
           setExams((prev) => {
-            const exists = prev.some((item) => item.title === decodedExam.title && item.questions.length === decodedExam.questions.length);
+            const exists = prev.some((item) => examFingerprint(item) === decodedFp);
             return exists ? prev : [decodedExam, ...prev];
           });
           try {
             const saved = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
-            const updated = [decodedExam, ...saved.filter((x) => x.id !== decodedExam.id)].slice(0, 30);
+            const updated = [
+              decodedExam,
+              ...saved.filter((x) => examFingerprint(x) !== decodedFp),
+            ].slice(0, 30);
             localStorage.setItem('quizmaster_portable_exams', JSON.stringify(updated));
           } catch (e) {}
           setShareCodeInput('');
@@ -1872,6 +2262,10 @@ setConfigModal({ title: exam.title, questions: exam.questions });
   };
 
   const saveEditExam = async () => {
+    if (userRole !== 'owner') {
+      showToast('Chỉ tài khoản Chủ mới được sửa đề thi.', 'error');
+      return;
+    }
     if (!editExamModal || !editExamModal.title.trim()) return;
     const newTitle = editExamModal.title.trim();
     const newSubject = editExamModal.subject.trim() || 'Chung';
@@ -1882,7 +2276,7 @@ setConfigModal({ title: exam.title, questions: exam.questions });
       )
     );
 
-    if (userRole === 'owner' && isFirebaseConfigured && db && user) {
+    if (isFirebaseConfigured && db && user) {
       try {
         await updateDoc(
           doc(db, 'artifacts', appId, 'public', 'data', 'public_exams', editExamModal.id),
@@ -1890,7 +2284,8 @@ setConfigModal({ title: exam.title, questions: exam.questions });
             title: newTitle,
             subject: newSubject,
             updatedBy: currentUsername,
-            updatedAt: Date.now(),
+            updatedAtMs: Date.now(),
+            updatedAt: serverTimestamp(),
           }
         );
         showToast('Đã cập nhật đề thi & đồng bộ tới tất cả tài khoản Khách!', 'success');
@@ -1905,17 +2300,103 @@ setConfigModal({ title: exam.title, questions: exam.questions });
               subject: newSubject,
               ownerUsername: target.ownerUsername || currentUsername,
               updatedBy: currentUsername,
-              updatedAt: Date.now(),
+              updatedAtMs: Date.now(),
+              updatedAt: serverTimestamp(),
             }
           ).catch(() => {});
         }
         showToast('Đã cập nhật thông tin đề thi!', 'success');
       }
+    } else {
+      try {
+        const saved = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
+        const idx = saved.findIndex((x) => x.id === editExamModal.id);
+        if (idx >= 0) {
+          saved[idx] = { ...saved[idx], title: newTitle, subject: newSubject };
+          localStorage.setItem('quizmaster_portable_exams', JSON.stringify(saved));
+        }
+      } catch (e) {}
+      showToast('Đã cập nhật thông tin đề thi cục bộ!', 'success');
     }
     setEditExamModal(null);
   };
 
+  const saveEditedQuestion = async () => {
+    if (!editQuestionModal) return;
+    if (!editQuestionModal.question.trim()) {
+      showToast('Nội dung câu hỏi không được để trống!', 'error');
+      return;
+    }
+    const cleanLevel = ['nb', 'th', 'vd'].includes(editQuestionModal.level)
+      ? editQuestionModal.level
+      : null;
+    const updatedFields = {
+      question: editQuestionModal.question.trim(),
+      options: editQuestionModal.options.map((o) => String(o || '').trim()),
+      correctIndex: Math.max(0, Math.min(3, Number(editQuestionModal.correctIndex) || 0)),
+      level: cleanLevel,
+      levelClassified: Boolean(cleanLevel),
+      explanation: String(editQuestionModal.explanation || '').trim(),
+      unitLabel: editQuestionModal.unitLabel.trim() || null,
+      chapter: editQuestionModal.unitLabel.trim() || null,
+    };
+
+    if (editQuestionModal.source === 'draft') {
+      setDraftQuestions((prev) =>
+        prev.map((q, idx) => (idx === editQuestionModal.index ? { ...q, ...updatedFields } : q))
+      );
+      showToast('Đã cập nhật câu hỏi trong bản nháp!', 'success');
+      setEditQuestionModal(null);
+      return;
+    }
+
+    if (userRole !== 'owner') {
+      showToast('Chỉ tài khoản Chủ mới được sửa câu hỏi trong Kho Đề.', 'error');
+      return;
+    }
+    const targetExam = exams.find((e) => e.id === editQuestionModal.examId);
+    if (!targetExam) return;
+    const nextQuestions = targetExam.questions.map((q, idx) =>
+      idx === editQuestionModal.index ? { ...q, ...updatedFields } : q
+    );
+    const updatedExam = {
+      ...targetExam,
+      unitSummary: buildUnitSummary(nextQuestions),
+      questions: nextQuestions,
+    };
+    setExams((prev) => prev.map((e) => (e.id === targetExam.id ? updatedExam : e)));
+    setPreviewExam((prev) => (prev && prev.id === targetExam.id ? updatedExam : prev));
+
+    if (isFirebaseConfigured && db && user) {
+      try {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'public_exams', targetExam.id), {
+          questions: nextQuestions,
+          unitSummary: updatedExam.unitSummary,
+          updatedBy: currentUsername,
+          updatedAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Đã lưu câu hỏi & đồng bộ lên Firestore!', 'success');
+      } catch (e) {
+        showToast('Đã cập nhật câu hỏi cục bộ (chưa đồng bộ được đám mây).', 'info');
+      }
+    } else {
+      try {
+        const saved = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
+        const nextSaved = [updatedExam, ...saved.filter((x) => x.id !== updatedExam.id)].slice(0, 50);
+        localStorage.setItem('quizmaster_portable_exams', JSON.stringify(nextSaved));
+      } catch (e) {}
+      showToast('Đã cập nhật câu hỏi cục bộ!', 'success');
+    }
+    setEditQuestionModal(null);
+  };
+
   const confirmDeleteExam = async () => {
+    if (userRole !== 'owner') {
+      showToast('Chỉ tài khoản Chủ mới được xóa đề thi.', 'error');
+      setDeleteExamModal(null);
+      return;
+    }
     if (!deleteExamModal) return;
     const idToDelete = deleteExamModal.id;
     setExams((prev) => prev.filter((e) => e.id !== idToDelete));
@@ -2037,12 +2518,7 @@ if (pool.length === 0) pool = [...configModal.questions];
 
   const submitQuiz = () => {
     if (!activeQuiz || activeQuiz.submitted) return;
-    const correct = activeQuiz.questions.reduce(
-      (sum, q, idx) => (activeQuiz.answers[idx] === q.correctIndex ? sum + 1 : sum),
-      0
-    );
-    const total = activeQuiz.questions.length;
-    const score = total > 0 ? Number(((correct / total) * 10).toFixed(2)) : 0;
+    const { correct, total, score } = computeQuizScore(activeQuiz);
 
     setActiveQuiz((prev) => ({ ...prev, submitted: true }));
     setHistory((prev) => [
@@ -2084,12 +2560,7 @@ const retryWrongQuestions = () => {
 };
   const saveScoreToLeaderboard = async () => {
     if (!activeQuiz || !activeQuiz.submitted || activeQuiz.savedToLB) return;
-    const correct = activeQuiz.questions.reduce(
-      (sum, q, idx) => (activeQuiz.answers[idx] === q.correctIndex ? sum + 1 : sum),
-      0
-    );
-    const total = activeQuiz.questions.length;
-    const score = total > 0 ? Number(((correct / total) * 10).toFixed(2)) : 0;
+    const { correct, total, score } = computeQuizScore(activeQuiz);
     const entry = {
       name: playerName.trim() || 'Thí sinh ẩn danh',
       score,
@@ -2110,13 +2581,13 @@ const retryWrongQuestions = () => {
         showToast('Đã lưu điểm lên Bảng xếp hạng trực tuyến!', 'success');
       } catch (e) {
         setLeaderboard((prev) =>
-          [{ id: `local-${Date.now()}`, ...entry }, ...prev].sort((a, b) => b.score - a.score)
+          sortLeaderboard([{ id: `local-${Date.now()}`, ...entry }, ...prev])
         );
         showToast('Đã lưu điểm vào Bảng xếp hạng cục bộ.', 'info');
       }
     } else {
       setLeaderboard((prev) =>
-        [{ id: `local-${Date.now()}`, ...entry }, ...prev].sort((a, b) => b.score - a.score)
+        sortLeaderboard([{ id: `local-${Date.now()}`, ...entry }, ...prev])
       );
       showToast('Đã lưu điểm vào Bảng xếp hạng cục bộ!', 'success');
     }
@@ -2158,7 +2629,19 @@ const retryWrongQuestions = () => {
   }
 };
 
+const persistLocalExam = (exam) => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('quizmaster_portable_exams') || '[]');
+    const updated = [exam, ...saved.filter((x) => x.id !== exam.id)].slice(0, 50);
+    localStorage.setItem('quizmaster_portable_exams', JSON.stringify(updated));
+  } catch (e) {}
+};
+
 const saveDraftExam = async (customQuestions = null, forceSave = false) => {
+  if (userRole !== 'owner') {
+    showToast('Chỉ tài khoản Chủ mới được lưu đề thi.', 'error');
+    return;
+  }
   const listToSave = Array.isArray(customQuestions) ? customQuestions : draftQuestions;
   if (listToSave.length === 0) return;
 
@@ -2213,10 +2696,12 @@ const saveDraftExam = async (customQuestions = null, forceSave = false) => {
 });
         showToast(`Đã lưu & đồng bộ đề "${newExam.title}" cho tất cả người dùng!`, 'success');
       } catch (e) {
-        showToast(`Đã lưu đề "${newExam.title}" vào Kho Đề cục bộ.`, 'info');
+        persistLocalExam({ ...newExam, id: `portable-${newExam.id}` });
+        showToast(`Đã lưu đề "${newExam.title}" vào bộ nhớ máy (chưa đồng bộ được đám mây).`, 'info');
       }
     } else {
-      showToast(`Đã lưu đề "${newExam.title}" vào Kho Đề!`, 'success');
+      persistLocalExam(newExam);
+      showToast(`Đã lưu đề "${newExam.title}" vào Kho Đề (đã lưu localStorage)!`, 'success');
     }
 
     setDraftQuestions([]);
@@ -2239,7 +2724,7 @@ const handleGenerateFromLecture = async () => {
   const requestedCount = Math.max(1, Math.min(100, Number(lectureCount) || 10));
   setIsGeneratingLecture(true);
   try {
-    const generated = await generateQuestionsFromLecture({
+    const { questions: generated, truncated } = await generateQuestionsFromLecture({
       title: lectureTitle,
       subject: lectureSubject,
       count: requestedCount,
@@ -2249,6 +2734,7 @@ const handleGenerateFromLecture = async () => {
       extraText: lectureNotes,
       fillWithAI: lectureFillWithAI,
     });
+    setIsTruncatedWarning(Boolean(truncated));
 
     if (generated.length === 0) {
       showToast('Chưa trích xuất được câu hỏi từ bài giảng.', 'info');
@@ -2262,7 +2748,12 @@ const handleGenerateFromLecture = async () => {
     setImportSubject(lectureSubject.trim() || 'Tổng hợp');
     setDraftQuestions(generated);
 
-    if (!lectureFillWithAI && generated.length < requestedCount) {
+    if (truncated) {
+      showToast(
+        `Đã tạo ${generated.length} câu. Lưu ý: tài liệu quá dài nên AI chỉ đọc 35.000 ký tự đầu tiên.`,
+        'info'
+      );
+    } else if (!lectureFillWithAI && generated.length < requestedCount) {
       showToast(
         `Tài liệu ngắn nên chỉ trích xuất được ${generated.length}/${requestedCount} câu (chế độ không bổ sung).`,
         'info'
@@ -2275,7 +2766,35 @@ const handleGenerateFromLecture = async () => {
   } finally {
     setIsGeneratingLecture(false);
   }
-};  // Thống kê nhanh
+};  // Đóng modal bằng phím Escape
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (editQuestionModal) setEditQuestionModal(null);
+      else if (resetPassModal) setResetPassModal(null);
+      else if (shareModal) setShareModal(null);
+      else if (duplicateModal) setDuplicateModal(null);
+      else if (confirmQuizAction) setConfirmQuizAction(null);
+      else if (deleteExamModal) setDeleteExamModal(null);
+      else if (editExamModal) setEditExamModal(null);
+      else if (previewExam) setPreviewExam(null);
+      else if (configModal) setConfigModal(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    editQuestionModal,
+    resetPassModal,
+    shareModal,
+    duplicateModal,
+    confirmQuizAction,
+    deleteExamModal,
+    editExamModal,
+    previewExam,
+    configModal,
+  ]);
+
+  // Thống kê nhanh
   const stats = useMemo(() => {
     const attempts = history.length;
     const avgScore = attempts > 0 ? (history.reduce((s, h) => s + h.score, 0) / attempts).toFixed(2) : '0.00';
@@ -2300,7 +2819,7 @@ const handleGenerateFromLecture = async () => {
   // Màn hình đăng nhập Chủ / Khách
   if (!userRole) {
     return (
-      <div className={darkMode ? 'dark' : ''}>
+      <div>
         <div className="min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex items-center justify-center p-4 transition-colors duration-200">
           <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6">
             <div className="flex items-start justify-between gap-2">
@@ -2383,7 +2902,7 @@ const handleGenerateFromLecture = async () => {
   }
 
 return (
-    <div className={darkMode ? 'dark' : ''}>
+    <div>
       <div className="min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200 flex flex-col">
         {/* ==================== HEADER GỌN GÀNG ==================== */}
         <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur">
@@ -2430,11 +2949,11 @@ return (
               >
                 {userRole === 'owner' ? (
                   <>
-                    <ShieldCheck className="w-3.5 h-3.5" /> Chủ đề
+                    <ShieldCheck className="w-3.5 h-3.5" /> Chủ{currentUsername ? ` • ${currentUsername}` : ''}
                   </>
                 ) : (
                   <>
-                    <User className="w-3.5 h-3.5" /> Khách
+                    <User className="w-3.5 h-3.5" /> {currentUsername || 'Khách'}
                   </>
                 )}
               </span>
@@ -2561,8 +3080,35 @@ return (
                   </button>
                 </div>
 
-                {/* Ô mở đề nhanh bằng Mã chia sẻ (dùng được ngay trong khung Preview) */}
-                </section>
+                {/* Ô mở đề nhanh bằng Mã chia sẻ (QM2 / QM1 / ID Firestore) */}
+                <form
+                  onSubmit={handleOpenByShareCode}
+                  className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100 dark:border-slate-800"
+                >
+                  <div className="relative flex-1">
+                    <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={shareCodeInput}
+                      onChange={(e) => setShareCodeInput(e.target.value)}
+                      placeholder="Dán mã chia sẻ (QM2:..., QM1:..., hoặc mã đề Firestore) để mở nhanh..."
+                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isLoadingShareCode}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 hover:opacity-90 text-white text-xs sm:text-sm font-semibold disabled:opacity-50 transition"
+                  >
+                    {isLoadingShareCode ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Share2 className="w-4 h-4" />
+                    )}
+                    Mở bằng mã
+                  </button>
+                </form>
+              </section>
 
               {/* Danh sách câu hỏi khớp từ khóa tìm kiếm */}
               {searchQuery.trim() && (
@@ -2673,15 +3219,26 @@ return (
                             <Play className="w-3.5 h-3.5" /> Làm bài
                           </button>
                           <button
+                            type="button"
                             onClick={() => setPreviewExam(exam)}
                             className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
                             title="Xem trước nội dung đề"
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-<button
-  type="button"                           
-onClick={() =>
+                          <button
+                            type="button"
+                            onClick={() => handleShareExam(exam)}
+                            className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition"
+                            title="Chia sẻ đề thi (link / mã QM2)"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
+                          {userRole === 'owner' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
                                   setEditExamModal({ id: exam.id, title: exam.title, subject: exam.subject })
                                 }
                                 className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
@@ -2690,12 +3247,15 @@ onClick={() =>
                                 <Edit3 className="w-4 h-4" />
                               </button>
                               <button
+                                type="button"
                                 onClick={() => setDeleteExamModal(exam)}
                                 className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition"
                                 title="Xóa đề"
                               >
                                 <Trash2 className="w-4 h-4" />
-                              </button>                  
+                              </button>
+                            </>
+                          )}
                         </div>
                       </article>
                     );
@@ -2739,7 +3299,7 @@ onClick={() =>
       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
   }`}
 >
-  <BookOpen className="w-4 h-4" /> Bài giảng (PWP)
+  <BookOpen className="w-4 h-4" /> Bài giảng (PPT)
 </button>
               </div>
 
@@ -3162,6 +3722,12 @@ onClick={() =>
   <Save className="w-4 h-4" /> Lưu vào Kho Đề
 </button>
                   </div>
+{isTruncatedWarning && (
+  <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
+    <AlertCircle className="w-4 h-4 shrink-0" />
+    <span>Tài liệu quá dài (&gt;35.000 ký tự). AI mới chỉ đọc phần đầu — bạn nên chia nhỏ theo từng chương để đủ câu hỏi.</span>
+  </div>
+)}
 {(() => {
   const unitSummary = buildUnitSummary(draftQuestions);
   const unitMode = detectExamUnitMode(draftQuestions, lectureStructureHint);
@@ -3212,9 +3778,28 @@ onClick={() =>
                                 {q.detectedBy === 'asterisk' && 'Dấu *'}
                                 {q.detectedBy === 'key' && 'Đáp án'}
                                 {q.detectedBy === 'ai' && '✨ AI nhận diện'}
-{q.detectedBy === 'ai-fill' && '✨ AI bổ sung'}
+                                {q.detectedBy === 'ai-fill' && '✨ AI bổ sung'}
                               </span>
                             )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditQuestionModal({
+                                  source: 'draft',
+                                  index: idx,
+                                  question: q.question || '',
+                                  options: [0, 1, 2, 3].map((i) => q.options?.[i] ?? ''),
+                                  correctIndex: q.correctIndex ?? 0,
+                                  level: ['nb', 'th', 'vd'].includes(q.level) ? q.level : '',
+                                  explanation: q.explanation || '',
+                                  unitLabel: q.unitLabel || q.chapter || '',
+                                })
+                              }
+                              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                              title="Chỉnh sửa câu hỏi này"
+                            >
+                              <Edit3 className="w-3 h-3" /> Sửa câu
+                            </button>
                           </div>
 <input
   type="text"
@@ -3335,12 +3920,8 @@ onClick={() =>
 
                   {/* Kết quả sau khi nộp bài + Lưu Bảng xếp hạng */}
                   {activeQuiz.submitted && (() => {
-                    const correct = activeQuiz.questions.reduce(
-                      (s, q, i) => (activeQuiz.answers[i] === q.correctIndex ? s + 1 : s),
-                      0
-                    );
-                    const total = activeQuiz.questions.length;
-                    const score = total > 0 ? ((correct / total) * 10).toFixed(2) : '0.00';
+                    const { correct, total, score: scoreNum } = computeQuizScore(activeQuiz);
+                    const score = scoreNum.toFixed(2);
                     return (
                       <section className="p-5 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-700 text-white shadow-lg space-y-4">
                         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -3407,9 +3988,11 @@ onClick={() =>
                             <span className="px-3 py-1 rounded-full bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-300 text-xs font-bold">
                               Câu {idx + 1} / {activeQuiz.questions.length}
                             </span>
-                            <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${badge.cls}`}>
-                              {badge.label}
-                            </span>
+                            {['nb', 'th', 'vd'].includes(q.level) && (
+                              <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -3524,8 +4107,8 @@ onClick={() =>
                     const hasCustomPos = matrixCoords.x !== null && matrixCoords.y !== null;
 
                     const customStyle =
-                      hasCustomPos && !isHorizontal
-                        ? { left: `${matrixCoords.x}px`, top: `${matrixCoords.y}px`, bottom: 'auto', transform: 'none' }
+                      hasCustomPos && (isDraggingMatrix || !isHorizontal)
+                        ? { left: `${matrixCoords.x}px`, top: `${matrixCoords.y}px`, right: 'auto', bottom: 'auto', transform: 'none' }
                         : undefined;
 
                     const posClass = isTop
@@ -3651,7 +4234,7 @@ onClick={() =>
                   className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 />
                 <input
-                  type="text"
+                  type="password"
                   value={newGuestPass}
                   onChange={(e) => setNewGuestPass(e.target.value)}
                   placeholder="Mật khẩu"
@@ -3682,11 +4265,21 @@ onClick={() =>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {guestAccounts.map((acc) => (
-                    <div key={acc.id} className="py-3 flex items-center justify-between gap-3 text-sm">
-                      <div>
+                    <div key={acc.id} className="py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-sm">
+                      <div className="min-w-0 flex-1">
                         <p className="font-bold">{acc.displayName || acc.username}</p>
-                        <p className="text-xs text-slate-500 font-mono">
-                          User: {acc.username} • Pass: {acc.password}
+                        <p className="text-xs text-slate-500 font-mono flex flex-wrap items-center gap-2 mt-0.5">
+                          <span>User: {acc.username}</span>
+                          <span>•</span>
+                          {acc.passwordHash ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-sans font-semibold text-[10px]">
+                              Mật khẩu đã mã hóa SHA-256
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 font-sans font-semibold text-[10px]">
+                              Mật khẩu cũ (chưa mã hóa — nên đặt lại)
+                            </span>
+                          )}
                         </p>
                         <div className="flex flex-wrap gap-1.5 mt-2">
                         {allSubjects
@@ -3736,13 +4329,30 @@ onClick={() =>
                         />
                        </div>
                       </div>
-                      <button
-                        onClick={() => handleDeleteGuestAccount(acc.username)}
-                        className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                        title="Xóa tài khoản"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-start">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setResetPassModal({
+                              username: acc.username,
+                              displayName: acc.displayName || acc.username,
+                              newPass: '',
+                            })
+                          }
+                          className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          title="Đặt lại mật khẩu"
+                        >
+                          <KeyRound className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteGuestAccount(acc.username)}
+                          className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                          title="Xóa tài khoản"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -3847,7 +4457,21 @@ onClick={() =>
 
               {/* Lịch sử làm bài gần đây */}
               <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
-                <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">Lịch sử làm bài gần đây</h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">Lịch sử làm bài gần đây</h2>
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistory([]);
+                        showToast('Đã xóa lịch sử làm bài cục bộ.', 'info');
+                      }}
+                      className="text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+                    >
+                      Xóa lịch sử
+                    </button>
+                  )}
+                </div>
                 {history.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400">
                     Bạn chưa hoàn thành bài thi nào trong phiên này.
@@ -3896,7 +4520,10 @@ onClick={() =>
 
         {/* ==================== MODAL CẤU HÌNH BÀI LÀM (DÙNG CHO CẢ ĐỀ LẺ & ĐỀ TRỘN) ==================== */}
         {configModal && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setConfigModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
@@ -4086,7 +4713,10 @@ onClick={() =>
 
         {/* ==================== MODAL XEM TRƯỚC ĐỀ ==================== */}
         {previewExam && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setPreviewExam(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
               <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                 <div>
@@ -4108,9 +4738,33 @@ onClick={() =>
                     key={q.id}
                     className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm"
                   >
-                    <p className="font-semibold text-slate-900 dark:text-slate-100 mb-1.5">
-                      Câu {idx + 1}: {q.question}
-                    </p>
+                    <div className="flex items-start justify-between gap-2 mb-1.5">
+                      <p className="font-semibold text-slate-900 dark:text-slate-100">
+                        Câu {idx + 1}: {q.question}
+                      </p>
+                      {userRole === 'owner' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditQuestionModal({
+                              source: 'exam',
+                              examId: previewExam.id,
+                              index: idx,
+                              question: q.question || '',
+                              options: [0, 1, 2, 3].map((i) => q.options?.[i] ?? ''),
+                              correctIndex: q.correctIndex ?? 0,
+                              level: ['nb', 'th', 'vd'].includes(q.level) ? q.level : '',
+                              explanation: q.explanation || '',
+                              unitLabel: q.unitLabel || q.chapter || '',
+                            })
+                          }
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                          title="Chỉnh sửa câu hỏi"
+                        >
+                          <Edit3 className="w-3 h-3" /> Sửa
+                        </button>
+                      )}
+                    </div>
                     <div className="grid sm:grid-cols-2 gap-1 text-xs">
                       {q.options.map((opt, oi) => (
                         <div
@@ -4134,7 +4788,10 @@ onClick={() =>
 
         {/* ==================== MODAL ĐỔI TÊN / MÔN HỌC ==================== */}
         {editExamModal && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setEditExamModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
               <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">Đổi tên / môn học</h3>
               <div className="space-y-3">
@@ -4173,7 +4830,10 @@ onClick={() =>
 
         {/* ==================== MODAL XÁC NHẬN XÓA ==================== */}
         {deleteExamModal && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setDeleteExamModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
               <div className="flex items-start gap-3">
                 <AlertCircle className="w-6 h-6 text-rose-500 shrink-0 mt-0.5" />
@@ -4203,7 +4863,10 @@ onClick={() =>
         )}
 {/* ==================== MODAL CHỐNG TRÙNG CÂU HỎI ==================== */}
         {duplicateModal && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setDuplicateModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
               <div className="flex items-start gap-3">
                 <AlertCircle className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
@@ -4258,7 +4921,10 @@ onClick={() =>
         )}
       {/* ==================== MODAL XÁC NHẬN NỘP / THOÁT BÀI ==================== */}
         {confirmQuizAction && activeQuiz && (
-          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setConfirmQuizAction(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
             <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
               <div className="flex items-start gap-3">
                 <AlertCircle className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
@@ -4301,6 +4967,283 @@ onClick={() =>
             </div>
           </div>
         )}
+        {/* ==================== MODAL CHIA SẺ ĐỀ THI ==================== */}
+        {shareModal && (
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setShareModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-base text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <Share2 className="w-4 h-4 text-indigo-500" /> Chia sẻ đề thi
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{shareModal.title}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShareModal(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-300"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {shareModal.loading ? (
+                <div className="py-8 flex flex-col items-center gap-2 text-indigo-600 dark:text-indigo-400">
+                  <Loader2 className="w-7 h-7 animate-spin" />
+                  <p className="text-xs font-semibold">Đang tạo liên kết & mã di động...</p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold">
+                    {shareModal.isOnlineSaved ? (
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        ✓ Đã đồng bộ lên Firestore
+                      </span>
+                    ) : (
+                      <span className="px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                        Chỉ dùng mã di động offline (QM2/QM1)
+                      </span>
+                    )}
+                  </div>
+
+                  {shareModal.isOnlineSaved && (
+                    <>
+                      <div className="space-y-1">
+                        <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                          Liên kết chia sẻ trực tuyến
+                        </label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            readOnly
+                            value={shareModal.url}
+                            className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleCopyFallback(shareModal.url, setCopiedShareUrl, 'liên kết chia sẻ')}
+                            className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            {copiedShareUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            {copiedShareUrl ? 'Đã chép' : 'Chép'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                          Mã ngắn Firestore
+                        </label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            readOnly
+                            value={shareModal.shareId}
+                            className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleCopyFallback(shareModal.shareId, setCopiedShareId, 'mã ngắn Firestore')}
+                            className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            {copiedShareId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            {copiedShareId ? 'Đã chép' : 'Chép'}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {shareModal.portableCode && (
+                    <div className="space-y-1">
+                      <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Mã di động tự chứa ({shareModal.portableCode.startsWith('QM2:') ? 'QM2 - đã nén gzip' : 'QM1'})
+                      </label>
+                      <textarea
+                        readOnly
+                        rows={4}
+                        value={shareModal.portableCode}
+                        className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] font-mono break-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleCopyFallback(shareModal.portableCode, setCopiedPortable, 'mã di động')}
+                        className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                      >
+                        {copiedPortable ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                        {copiedPortable ? 'Đã sao chép mã di động' : 'Sao chép mã di động'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== MODAL SỬA CÂU HỎI ==================== */}
+        {editQuestionModal && (
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setEditQuestionModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">
+                  Chỉnh sửa câu {editQuestionModal.index + 1}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditQuestionModal(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-300"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Nội dung câu hỏi</label>
+                  <textarea
+                    rows={3}
+                    value={editQuestionModal.question}
+                    onChange={(e) => setEditQuestionModal({ ...editQuestionModal, question: e.target.value })}
+                    className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold">Đáp án (chọn đáp án đúng)</label>
+                  {[0, 1, 2, 3].map((oi) => (
+                    <div key={oi} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditQuestionModal({ ...editQuestionModal, correctIndex: oi })}
+                        className={`w-9 h-9 rounded-xl text-xs font-bold border shrink-0 transition ${
+                          editQuestionModal.correctIndex === oi
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                        }`}
+                        title="Đánh dấu là đáp án đúng"
+                      >
+                        {LETTERS[oi]}
+                      </button>
+                      <input
+                        type="text"
+                        value={editQuestionModal.options[oi] ?? ''}
+                        onChange={(e) => {
+                          const nextOpts = [...editQuestionModal.options];
+                          nextOpts[oi] = e.target.value;
+                          setEditQuestionModal({ ...editQuestionModal, options: nextOpts });
+                        }}
+                        className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Mức độ</label>
+                    <select
+                      value={editQuestionModal.level}
+                      onChange={(e) => setEditQuestionModal({ ...editQuestionModal, level: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                    >
+                      <option value="">Chưa phân loại</option>
+                      <option value="nb">Nhận biết</option>
+                      <option value="th">Thông hiểu</option>
+                      <option value="vd">Vận dụng</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Chương / Bài</label>
+                    <input
+                      type="text"
+                      value={editQuestionModal.unitLabel}
+                      onChange={(e) => setEditQuestionModal({ ...editQuestionModal, unitLabel: e.target.value })}
+                      placeholder="VD: Chương 1: Đạo hàm"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Giải thích</label>
+                  <textarea
+                    rows={2}
+                    value={editQuestionModal.explanation}
+                    onChange={(e) => setEditQuestionModal({ ...editQuestionModal, explanation: e.target.value })}
+                    className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditQuestionModal(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-semibold"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  onClick={saveEditedQuestion}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold"
+                >
+                  Lưu câu hỏi
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== MODAL ĐẶT LẠI MẬT KHẨU KHÁCH ==================== */}
+        {resetPassModal && (
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setResetPassModal(null); }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <form
+              onSubmit={handleResetGuestPassword}
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4"
+            >
+              <div>
+                <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">Đặt lại mật khẩu</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Tài khoản: {resetPassModal.displayName} ({resetPassModal.username})
+                </p>
+              </div>
+              <input
+                type="password"
+                value={resetPassModal.newPass}
+                onChange={(e) => setResetPassModal({ ...resetPassModal, newPass: e.target.value })}
+                placeholder="Nhập mật khẩu mới..."
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setResetPassModal(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-semibold"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold"
+                >
+                  Cập nhật
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
   {/* ==================== TOAST THÔNG BÁO ==================== */}
         {toast && (
           <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-xs sm:text-sm font-semibold shadow-xl flex items-center gap-2 max-w-[90vw]">
